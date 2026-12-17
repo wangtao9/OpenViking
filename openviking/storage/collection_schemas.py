@@ -145,6 +145,7 @@ class CollectionSchemas:
                 {"FieldName": "md5", "FieldType": "string", "DefaultValue": ""},
                 {"FieldName": "account_id", "FieldType": "string"},
                 {"FieldName": "owner_user_id", "FieldType": "string"},
+                {"FieldName": "acl_grants", "FieldType": "list<string>"},
                 {
                     "FieldName": ACL_MODE_FIELD,
                     "FieldType": "string",
@@ -177,6 +178,7 @@ class CollectionSchemas:
                 "account_id",
                 "owner_user_id",
                 ACL_MODE_FIELD,
+                "acl_grants",
                 *ACL_GRANT_FIELDS,
             ]
         )

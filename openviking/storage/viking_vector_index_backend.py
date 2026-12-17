@@ -182,6 +182,7 @@ class _PreparedVectorTransfer:
     batches: int
     affected_target_ids: tuple[str, ...] = ()
     target_acl_fields: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    native_acl: bool = False
 
 
 @dataclass
@@ -1405,6 +1406,7 @@ class VikingVectorIndexBackend:
         self._collection_name = self._config.name or "context" if self._config else None
         self._index_name = self._config.index_name or DEFAULT_INDEX_NAME if self._config else None
         self.acl_manager: Optional[AclManager] = None
+        self._native_acl_accounts: set[str] = set()
         self._account_backends: Dict[str, _SingleAccountBackend] = {}
         self._vector_config_resolver = None
         self._account_backend_locks = KeyedAsyncLockPool[str]()
@@ -1824,6 +1826,69 @@ class VikingVectorIndexBackend:
 
     async def get_strict(self, ids: List[str], *, ctx: RequestContext) -> List[Dict[str, Any]]:
         return await (await self._get_backend_for_context(ctx)).get_strict(ids)
+
+    async def native_acl_supported(self, ctx: RequestContext) -> bool:
+        backend = await self._get_backend_for_context(ctx)
+        probe = getattr(getattr(backend, "_adapter", None), "native_acl_supported", None)
+        supported = callable(probe) and await backend._async_adapter.run(probe) is True
+        if supported:
+            self._native_acl_accounts.add(ctx.account_id)
+        elif ctx.account_id in self._native_acl_accounts:
+            raise RuntimeError("Native ACL capability disappeared")
+        return supported
+
+    async def native_acl_records(
+        self,
+        uris: Iterable[str],
+        *,
+        ctx: RequestContext,
+        effective: bool,
+    ) -> List[Dict[str, Any]]:
+        if not await self.native_acl_supported(ctx):
+            raise RuntimeError("Native ACL model is not ready")
+        backend = await self._get_backend_for_context(ctx)
+        records: List[Dict[str, Any]] = []
+        values = sorted(set(uris))
+        if not effective:
+            # Raw reads must find newly written reset boundaries before indexing.
+            ids = sorted(
+                {
+                    vector_record_id(ctx.account_id, uri, level)
+                    for uri in values
+                    for level in (0, 1, 2)
+                }
+            )
+            for offset in range(0, len(ids), 100):
+                records.extend(await backend.get_strict(ids[offset : offset + 100]))
+            return [
+                row
+                for row in records
+                if row.get("account_id") == ctx.account_id and row.get("uri") in values
+            ]
+        for offset in range(0, len(values), 100):
+            scope = And(
+                [
+                    Eq("account_id", ctx.account_id),
+                    Or(
+                        [
+                            PathScope("uri", value, depth=0)
+                            for value in values[offset : offset + 100]
+                        ]
+                    ),
+                ]
+            )
+            cursor = None
+            while True:
+                page, cursor = await backend.scroll(
+                    filter=scope,
+                    limit=500,
+                    cursor=cursor,
+                    output_fields=["id", "uri", "level", "account_id", "acl_mode", "acl_grants"],
+                )
+                records.extend(page)
+                if cursor is None:
+                    break
+        return [record for record in records if record.get("account_id") == ctx.account_id]
 
     async def delete(self, ids: List[str], *, ctx: RequestContext) -> int:
         backend = await self._get_backend_for_context(ctx)
@@ -3763,6 +3828,10 @@ class VikingVectorIndexBackend:
             batches=batches,
             affected_target_ids=tuple(affected_target_ids),
             target_acl_fields=target_acl_fields,
+            native_acl=(
+                self.acl_manager is not None
+                and await self.acl_manager._uses_native_inheritance(ctx)
+            ),
         )
 
     async def copy_uri_mapping(
@@ -3809,7 +3878,11 @@ class VikingVectorIndexBackend:
             )
             for record in source_records
         ]
-        if target_acl_fields:
+        if prepared.native_acl:
+            target_payloads = self.acl_manager.native_transfer_records(
+                target_payloads, target_acl_fields
+            )
+        elif target_acl_fields:
             for payload in target_payloads:
                 acl_fields = target_acl_fields.get(
                     self._vector_entry_uri(str(payload["uri"]), target_acl_fields)
@@ -3828,7 +3901,7 @@ class VikingVectorIndexBackend:
                 attempted_target_ids.extend(str(payload["id"]) for payload in payload_batch)
                 written_ids = (
                     await self._upsert_many_raw(payload_batch, ctx=ctx)
-                    if target_acl_fields
+                    if target_acl_fields or prepared.native_acl
                     else await self.upsert_many(payload_batch, ctx=ctx)
                 )
                 if len(written_ids) != len(payload_batch):
@@ -3924,6 +3997,15 @@ class VikingVectorIndexBackend:
             if acl_fields is not None:
                 payload.update(acl_fields)
             target_payloads.append(payload)
+        if prepared.native_acl:
+            canonical_sources = self.acl_manager._native_record_map(source_records)
+            result.source_acl = {
+                uri: {key: value for key, value in row.items() if key in ACL_CONTEXT_FIELDS}
+                for uri, row in canonical_sources.items()
+            }
+            target_payloads = self.acl_manager.native_transfer_records(
+                target_payloads, target_acl_fields
+            )
         target_ids = [str(payload["id"]) for payload in target_payloads]
         await self._clear_transfer_targets(ctx, prepared.affected_target_ids, target_payloads)
         attempted_target_ids: List[str] = []
@@ -3933,7 +4015,7 @@ class VikingVectorIndexBackend:
                 attempted_target_ids.extend(str(payload["id"]) for payload in payload_batch)
                 written_ids = (
                     await self._upsert_many_raw(payload_batch, ctx=ctx)
-                    if target_acl_fields
+                    if target_acl_fields or prepared.native_acl
                     else await self.upsert_many(payload_batch, ctx=ctx)
                 )
                 if len(written_ids) != len(payload_batch):
@@ -4084,7 +4166,16 @@ class VikingVectorIndexBackend:
             if scope is not None and self._targets_within_visible_roots(ctx, [scope]):
                 # The request itself enforces the visible root. Resources still need READ ACL.
                 if acl_enabled and is_acl_uri(scope) and ctx.role != Role.ADMIN:
-                    return And([account_filter, acl_filter(ctx, AclAction.READ)])
+                    return And(
+                        [
+                            account_filter,
+                            acl_filter(
+                                ctx,
+                                AclAction.READ,
+                                native_inheritance=ctx.account_id in self._native_acl_accounts,
+                            ),
+                        ]
+                    )
                 return account_filter
         if not acl_enabled:
             return And(
@@ -4097,7 +4188,11 @@ class VikingVectorIndexBackend:
         shared_acl_filter = And(
             [
                 PathScope("uri", "viking://resources", depth=-1),
-                acl_filter(ctx, AclAction.READ),
+                acl_filter(
+                    ctx,
+                    AclAction.READ,
+                    native_inheritance=ctx.account_id in self._native_acl_accounts,
+                ),
             ]
         )
         access_filters: List[FilterExpr] = [
@@ -4113,7 +4208,10 @@ class VikingVectorIndexBackend:
         return And([account_filter, Or(access_filters)])
 
     async def _acl_enabled(self, ctx: RequestContext) -> bool:
-        return self.acl_manager is not None and await self.acl_manager.is_enabled(ctx.account_id)
+        enabled = self.acl_manager is not None and await self.acl_manager.is_enabled(ctx.account_id)
+        if enabled:
+            await self.native_acl_supported(ctx)
+        return enabled
 
     @staticmethod
     def _merge_filters(*filters: Optional[FilterExpr | Dict[str, Any]]) -> Optional[FilterExpr]:

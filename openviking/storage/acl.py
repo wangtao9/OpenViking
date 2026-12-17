@@ -60,9 +60,10 @@ _MASK_LEVEL = {mask: level for level, mask in _LEVEL_MASK.items()}
 EMPTY_ACL_GRANT = "none"
 ACL_GRANT_FIELDS = ("acl_direct_grants", "acl_inherited_grants")
 ACL_MODE_FIELD = "acl_mode"
+ACL_NATIVE_GRANTS_FIELD = "acl_grants"
 DIRECTORY_ACL_LOCK_TIMEOUT_SECS = 10.0
-ACL_CONTEXT_FIELDS = frozenset((ACL_MODE_FIELD, *ACL_GRANT_FIELDS))
-_ACL_OUTPUT_FIELDS = ["uri", *sorted(ACL_CONTEXT_FIELDS)]
+ACL_CONTEXT_FIELDS = frozenset((ACL_MODE_FIELD, ACL_NATIVE_GRANTS_FIELD, *ACL_GRANT_FIELDS))
+_ACL_OUTPUT_FIELDS = ["uri", ACL_MODE_FIELD, *ACL_GRANT_FIELDS]
 
 
 @dataclass(frozen=True)
@@ -137,6 +138,9 @@ class EffectiveAcl:
     mode: AclMode
     direct: DirectAcl
     inherited: DirectAcl
+    # Native serving values are authoritative even while raw rows converge.
+    effective_override: DirectAcl | None = None
+    raw_grants_present: bool | None = None
 
     @classmethod
     def from_permissions(
@@ -162,11 +166,20 @@ class EffectiveAcl:
 
     @property
     def permissions(self) -> DirectAcl:
+        if self.effective_override is not None:
+            return self.effective_override
         if self.mode == AclMode.RESTRICTED:
             return self.direct
         return self.inherited.union(self.direct)
 
     def context_fields(self) -> dict[str, Any]:
+        if self.effective_override is not None:
+            fields: dict[str, Any] = {ACL_MODE_FIELD: self.mode.value}
+            if self.raw_grants_present:
+                fields[ACL_NATIVE_GRANTS_FIELD] = [
+                    _encode_grant(entry) for entry in self.direct.entries
+                ]
+            return fields
         return {
             ACL_MODE_FIELD: self.mode.value,
             **self.direct.context_fields("acl_direct"),
@@ -250,9 +263,23 @@ def acl_grant_tokens(principals: Iterable[str], action: AclAction) -> list[str]:
     ]
 
 
-def acl_filter(ctx: RequestContext, action: AclAction, *, denied: bool = False) -> FilterExpr:
+def acl_filter(
+    ctx: RequestContext,
+    action: AclAction,
+    *,
+    denied: bool = False,
+    native_inheritance: bool = False,
+) -> FilterExpr:
     """Filter shared-resource ACL records; callers handle role and namespace bypasses."""
     grants = acl_grant_tokens(acl_principals(ctx), action)
+    if native_inheritance:
+        return RawDSL(
+            {
+                "op": "must_not" if denied else "must",
+                "field": ACL_NATIVE_GRANTS_FIELD,
+                "conds": grants,
+            }
+        )
     controlled_modes = [AclMode.INHERIT.value, AclMode.RESTRICTED.value]
     grant_op = "must_not" if denied else "must"
     direct = RawDSL({"op": grant_op, "field": "acl_direct_grants", "conds": grants})
@@ -322,6 +349,49 @@ def acl_allows(acl: EffectiveAcl, ctx: RequestContext, action: AclAction) -> boo
     return permission is not None and permission.allows(action)
 
 
+def convert_legacy_acl_records(records: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Convert an offline raw snapshot for a new model, preserving the input.
+
+    Legacy direct copies at L0/L1/L2 must agree. An ambiguous old empty value
+    remains an explicit empty value; inherited grants never become declarations.
+    """
+    grouped: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
+    for row in records:
+        grouped.setdefault((str(row.get("account_id", "")), str(row["uri"])), []).append(row)
+    sources: dict[tuple[str, str], tuple[Any, dict[str, Any]]] = {}
+    for key, rows in grouped.items():
+        signatures = []
+        for row in rows:
+            field = (
+                ACL_NATIVE_GRANTS_FIELD if ACL_NATIVE_GRANTS_FIELD in row else "acl_direct_grants"
+            )
+            present = row.get(field) is not None
+            grants = DirectAcl.from_context_fields(row, field.removesuffix("_grants"))
+            mode = AclMode(row.get(ACL_MODE_FIELD) or AclMode.INHERIT.value)
+            signatures.append(
+                (mode.value, present, tuple(_encode_grant(e) for e in grants.entries))
+            )
+        if len(set(signatures)) != 1:
+            raise RuntimeError(f"conflicting legacy ACL copies: {key[1]}")
+        canonical = min(rows, key=lambda row: (row.get("level", 2), str(row["id"])))
+        mode, present, grants = signatures[0]
+        fields: dict[str, Any] = {ACL_MODE_FIELD: mode}
+        if present:
+            fields[ACL_NATIVE_GRANTS_FIELD] = list(grants)
+        sources[key] = (canonical["id"], fields)
+    result = []
+    for record in records:
+        row = {key: value for key, value in record.items() if key not in ACL_CONTEXT_FIELDS}
+        uri = str(row["uri"])
+        if is_acl_uri(uri):
+            canonical_id, fields = sources[(str(row.get("account_id", "")), uri)]
+            row.update(
+                fields if row["id"] == canonical_id else {ACL_MODE_FIELD: AclMode.INHERIT.value}
+            )
+        result.append(row)
+    return result
+
+
 class AclManager:
     """Stores ACL state in the context collection."""
 
@@ -337,6 +407,166 @@ class AclManager:
     def set_principal_directory(self, directory: AclPrincipalDirectory) -> None:
         """Bind the registered identities used by API key authentication."""
         self._principal_directory = directory
+
+    async def _uses_native_inheritance(self, ctx: RequestContext) -> bool:
+        probe = getattr(self._context_store, "native_acl_supported", None)
+        return callable(probe) and await probe(ctx) is True
+
+    @staticmethod
+    def native_transfer_records(
+        records: Sequence[dict[str, Any]],
+        destination_fields: Mapping[str, Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Keep destination ACL policy on one canonical record per logical URI."""
+        clean = [
+            {key: value for key, value in row.items() if key not in ACL_CONTEXT_FIELDS}
+            for row in records
+        ]
+        canonical = AclManager._native_record_map(clean)
+        for row in clean:
+            uri = str(row["uri"])
+            if not is_acl_uri(uri):
+                continue
+            row[ACL_MODE_FIELD] = AclMode.INHERIT.value
+            if row["id"] == canonical[uri]["id"]:
+                fields = destination_fields.get(uri, {})
+                row[ACL_MODE_FIELD] = fields.get(ACL_MODE_FIELD) or AclMode.INHERIT.value
+                if fields.get(ACL_NATIVE_GRANTS_FIELD) is not None:
+                    row[ACL_NATIVE_GRANTS_FIELD] = list(fields[ACL_NATIVE_GRANTS_FIELD])
+        return clean
+
+    @staticmethod
+    def _native_record_map(
+        records: Sequence[Mapping[str, Any]],
+        selected_ids: Mapping[str, Any] | None = None,
+    ) -> dict[str, Mapping[str, Any]]:
+        grouped: dict[str, list[Mapping[str, Any]]] = {}
+        for record in records:
+            uri = str(record["uri"])
+            if selected_ids is not None and record.get("id") != selected_ids.get(uri):
+                continue
+            grouped.setdefault(uri, []).append(record)
+        result: dict[str, Mapping[str, Any]] = {}
+        for uri, candidates in grouped.items():
+            declarations = [
+                row
+                for row in candidates
+                if row.get(ACL_NATIVE_GRANTS_FIELD) is not None
+                or row.get(ACL_MODE_FIELD) == AclMode.RESTRICTED.value
+            ]
+            if len(declarations) > 1 or (selected_ids is not None and len(candidates) > 1):
+                raise RuntimeError(f"duplicate canonical ACL declaration: {uri}")
+            # L0 is the directory's canonical record; L2 is a file's record.
+            # Ordinary L1/L2 sidecars at the same logical URI do not declare ACL.
+            result[uri] = (
+                declarations[0]
+                if declarations
+                else min(candidates, key=lambda row: (row.get("level", 2), str(row.get("id", ""))))
+            )
+        return result
+
+    @staticmethod
+    def _native_grants(record: Mapping[str, Any]) -> DirectAcl:
+        return DirectAcl.from_context_fields(
+            {"acl_grants": record.get(ACL_NATIVE_GRANTS_FIELD, [])}, "acl"
+        )
+
+    async def _resolve_native_many(
+        self,
+        uris: Sequence[str],
+        ctx: RequestContext,
+        *,
+        update: AclUpdate | None = None,
+    ) -> dict[str, EffectiveAcl]:
+        chains = {uri: acl_ancestors(uri) for uri in uris}
+        lookup = {parent for chain in chains.values() for parent in chain}
+        raw = self._native_record_map(
+            await self._context_store.native_acl_records(lookup, ctx=ctx, effective=False)
+        )
+        selected = self._native_record_map(
+            await self._context_store.native_acl_records(lookup, ctx=ctx, effective=True),
+            {uri: record["id"] for uri, record in raw.items()},
+        )
+        if "viking://resources" not in selected:
+            raise RuntimeError("Native ACL requires the canonical resources root")
+        missing = set(raw) - set(selected)
+        if missing:
+            raise RuntimeError(f"Canonical ACL record is not indexed: {sorted(missing)[0]}")
+        result: dict[str, EffectiveAcl] = {}
+        for uri, chain in chains.items():
+            direct = self._native_grants(raw.get(uri, {}))
+            mode = AclMode(raw.get(uri, {}).get(ACL_MODE_FIELD) or AclMode.INHERIT.value)
+            nearest = next(parent for parent in reversed(chain) if parent in selected)
+            effective = self._native_grants(selected[nearest])
+            parent = next((parent for parent in reversed(chain[:-1]) if parent in selected), None)
+            inherited = self._native_grants(selected[parent]) if parent else DirectAcl()
+            if update is not None and update.uri in chain:
+                # Preview an authorized change from raw declarations only.
+                effective = DirectAcl()
+                for ancestor in chain:
+                    stored = raw.get(ancestor, {})
+                    local = self._native_grants(stored)
+                    ancestor_mode = AclMode(stored.get(ACL_MODE_FIELD) or AclMode.INHERIT.value)
+                    if ancestor == update.uri:
+                        if update.acl.entries is not None:
+                            local = DirectAcl.from_entries(update.acl.entries)
+                        ancestor_mode = update.acl.acl_mode or ancestor_mode
+                    if ancestor == uri:
+                        inherited = effective
+                        direct, mode = local, ancestor_mode
+                    effective = (
+                        local if ancestor_mode == AclMode.RESTRICTED else effective.union(local)
+                    )
+            present = raw.get(uri, {}).get(ACL_NATIVE_GRANTS_FIELD) is not None
+            if update is not None and update.uri == uri and update.acl.entries is not None:
+                present = True
+            result[uri] = EffectiveAcl(mode, direct, inherited, effective, present)
+        return result
+
+    async def _native_source_records(
+        self,
+        records: Sequence[dict[str, Any]],
+        ctx: RequestContext,
+        *,
+        update: AclUpdate | None = None,
+    ) -> list[dict[str, Any]]:
+        uris = {
+            str(row["uri"]) for row in records if row.get("uri") and is_acl_uri(str(row["uri"]))
+        }
+        raw = self._native_record_map(
+            await self._context_store.native_acl_records(uris, ctx=ctx, effective=False)
+        )
+        incoming = self._native_record_map(
+            [
+                {key: value for key, value in row.items() if key not in ACL_CONTEXT_FIELDS}
+                for row in records
+                if str(row.get("uri", "")) in uris
+            ]
+        )
+        output = []
+        for record in records:
+            row = {key: value for key, value in record.items() if key not in ACL_CONTEXT_FIELDS}
+            uri = str(row.get("uri", ""))
+            if uri in uris:
+                source = raw.get(uri, {})
+                canonical = source or incoming[uri]
+                is_canonical = row.get("id") == canonical.get("id")
+                row[ACL_MODE_FIELD] = (
+                    source.get(ACL_MODE_FIELD) or AclMode.INHERIT.value
+                    if is_canonical
+                    else AclMode.INHERIT.value
+                )
+                if is_canonical and source.get(ACL_NATIVE_GRANTS_FIELD) is not None:
+                    row[ACL_NATIVE_GRANTS_FIELD] = list(source[ACL_NATIVE_GRANTS_FIELD])
+                if is_canonical and update is not None and update.uri == uri:
+                    if update.acl.entries is not None:
+                        row[ACL_NATIVE_GRANTS_FIELD] = [
+                            _encode_grant(entry) for entry in update.acl.entries
+                        ]
+                    if update.acl.acl_mode is not None:
+                        row[ACL_MODE_FIELD] = update.acl.acl_mode.value
+            output.append(row)
+        return output
 
     async def validate_principals(self, principals: Iterable[str], ctx: RequestContext) -> None:
         """Reject grants that cannot apply within the resource's account."""
@@ -447,7 +677,12 @@ class AclManager:
             [
                 Eq("account_id", ctx.account_id),
                 PathScope("uri", uri, depth=-1),
-                acl_filter(ctx, action, denied=True),
+                acl_filter(
+                    ctx,
+                    action,
+                    denied=True,
+                    native_inheritance=await self._uses_native_inheritance(ctx),
+                ),
             ]
         )
         cursor: str | None = None
@@ -495,6 +730,8 @@ class AclManager:
         unique_uris = list(dict.fromkeys(uris))
         if not unique_uris:
             return {}
+        if await self._uses_native_inheritance(ctx):
+            return await self._resolve_native_many(unique_uris, ctx, update=update)
         ancestors_by_uri = {uri: acl_ancestors(uri) for uri in unique_uris}
         # Fetch targets together with their non-root ancestors in one batch so
         # L0/L1 sidecars (e.g. /.abstract.md), unindexed paths, and inherited
@@ -554,6 +791,8 @@ class AclManager:
         *,
         update: AclUpdate | None = None,
     ) -> list[dict[str, Any]]:
+        if await self._uses_native_inheritance(ctx):
+            return await self._native_source_records(records, ctx, update=update)
         resource_uris: set[str] = set()
         for record in records:
             uri = record.get("uri")
@@ -642,6 +881,8 @@ class AclManager:
         return effective_by_uri[root_uri]
 
     async def refresh_context_subtree(self, uri: str, ctx: RequestContext) -> None:
+        if await self._uses_native_inheritance(ctx):
+            return
         records = await self._subtree_records(uri, ctx)
         if records:
             await self._apply_subtree(uri, records, ctx)
@@ -666,6 +907,19 @@ class AclManager:
         proposed_direct = DirectAcl.from_entries(entries) if entries is not None else None
         if proposed_direct is not None:
             await self.validate_principals((e.principal for e in proposed_direct.entries), ctx)
+        if await self._uses_native_inheritance(ctx):
+            records = await self._context_store.native_acl_records([uri], ctx=ctx, effective=False)
+            canonical = self._native_record_map(records).get(uri)
+            if canonical is None:
+                raise InvalidArgumentError(
+                    "Native ACL target requires one canonical context record"
+                )
+            update = AclUpdate(uri=uri, acl=AclSpec(entries=entries, acl_mode=acl_mode))
+            updated = await self._native_source_records([dict(canonical)], ctx, update=update)
+            ids = await self._context_store._upsert_many_raw(updated, ctx=ctx)
+            if len(ids) != 1:
+                raise RuntimeError("Failed to update canonical ACL record")
+            return (await self._resolve_native_many([uri], ctx, update=update))[uri]
         old_records = await self._subtree_records(uri, ctx)
         try:
             effective = await self._apply_subtree(

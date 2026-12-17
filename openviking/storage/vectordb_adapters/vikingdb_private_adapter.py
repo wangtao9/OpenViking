@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
+from openviking.storage.acl_native_model import supports_native_acl_model
 from openviking.storage.vectordb.collection.collection import Collection
 from openviking.storage.vectordb.collection.vikingdb_clients import VIKINGDB_APIS, VikingDBClient
 from openviking.storage.vectordb.collection.vikingdb_collection import VikingDBCollection
@@ -44,6 +45,7 @@ class VikingDBPrivateCollectionAdapter(CollectionAdapter):
         self._headers = headers
         self._project_name = project_name
         self._collection_meta: Dict[str, Any] = {}
+        self._native_acl_was_enabled = False
 
     @classmethod
     def from_config(cls, config: Any):
@@ -98,6 +100,32 @@ class VikingDBPrivateCollectionAdapter(CollectionAdapter):
         self.get_collection()
         if not supports_item_catalog(self._collection_meta):
             raise NotImplementedError("VikingDB collection does not have the Item schema")
+
+    def native_acl_supported(self) -> bool:
+        self.get_collection()
+        # Refresh the index capability. A failed probe after activation cannot
+        # silently switch back to legacy grants and widen permissions.
+        index = self._collection.get_index(self._index_name)
+        supported = isinstance(index, dict) and supports_native_acl_model(
+            self._collection_meta, index
+        )
+        configured = any(
+            field.get("FieldName") == "acl_grants"
+            and field.get("InheritanceMode") == "union_with_reset"
+            for field in self._collection_meta.get("Fields", [])
+        )
+        model = index.get("FieldInheritanceModel", {}) if isinstance(index, dict) else {}
+        if isinstance(model, dict) and isinstance(model.get("inheritance_fields"), list):
+            configured |= any(
+                isinstance(field, dict)
+                and field.get("field_name") == "acl_grants"
+                and field.get("inheritance_mode") == "union_with_reset"
+                for field in model["inheritance_fields"]
+            )
+        if (self._native_acl_was_enabled or configured) and not supported:
+            raise RuntimeError("Native ACL model is no longer ready")
+        self._native_acl_was_enabled |= supported
+        return supported
 
     def _sanitize_scalar_index_fields(
         self,
