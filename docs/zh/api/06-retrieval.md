@@ -941,6 +941,8 @@ MCP grep 工具和 CLI 表格输出把这句提示放在结果文本开头，CLI
 
 设置 `files_with_matches=true` 时，结果返回 `files`、`count`、`files_scanned` 及已有的截断/索引提示，不返回 `matches` 或匹配行内容。该参数沿用 grep 的引擎选择；直接扫描文件系统仍使用 `strict=true`。CLI 的 `-l` / `--files-with-matches` 每行输出一个 URI，`-o json` 保留元数据。文件模式省略上下文和标签展示，标签及 URI 过滤仍生效。
 
+MCP `grep` 工具支持相同的 `files_with_matches` 参数，跨模式合并去重的文件 URI，并保留各模式的错误和上限/索引提示。每个模式有独立的 `node_limit`，文件模式按文件数计数。TypeScript 使用 `client.grep(uri, pattern, { filesWithMatches: true })`；Go 通过 `GrepOptions{FilesWithMatches: true}` 调用 `Grep` 或 `GrepMulti`。两个 SDK 均保留文件结果的元数据，未启用时省略新增请求字段。
+
 ```bash
 ov grep "timeout" --uri viking://resources -l -n 20
 ov grep "timeout" --uri viking://resources -l --strict -o json

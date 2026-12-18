@@ -455,7 +455,9 @@ type GrepOptions struct {
 	LevelLimit      *int
 	ExcludeURI      string
 	Tags            []string
-	IncludeTags     bool
+	// FilesWithMatches returns unique file URIs and makes NodeLimit count files.
+	FilesWithMatches bool
+	IncludeTags      bool
 }
 
 // GlobOptions controls Glob.

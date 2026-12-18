@@ -942,6 +942,8 @@ The MCP grep tool and CLI table output place this notice before their results. C
 
 When `files_with_matches=true`, the result contains `files`, `count`, `files_scanned`, and any truncation/index notices, without `matches` or line content. This option preserves the grep engine selection; use `strict=true` for direct filesystem search. CLI `-l` / `--files-with-matches` prints one URI per line, and `-o json` preserves the metadata. Context and tag display are omitted, while tag and URI filters still apply.
 
+The MCP `grep` tool accepts the same `files_with_matches` flag, merges unique file URIs across patterns, and preserves per-pattern errors and limit/index notices. Each pattern has its own `node_limit`, counting files in this mode. TypeScript uses `client.grep(uri, pattern, { filesWithMatches: true })`; Go uses `GrepOptions{FilesWithMatches: true}` with `Grep` or `GrepMulti`. Both SDKs preserve the file response metadata and omit the new request field when disabled.
+
 ```bash
 ov grep "timeout" --uri viking://resources -l -n 20
 ov grep "timeout" --uri viking://resources -l --strict -o json

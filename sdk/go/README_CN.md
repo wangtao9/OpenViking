@@ -33,6 +33,14 @@ Go SDK 发送的身份请求头与 Python HTTP client 一致：
 
 Go SDK 不保留旧 `agent_id` 兼容路径。
 
+## 匹配文件
+
+使用 `client.Grep(ctx, uri, pattern, &openviking.GrepOptions{FilesWithMatches: true})`
+在 `files` 中返回去重的匹配文件 URI。`GrepMulti` 支持相同选项，用于多个 URI
+范围。响应保留 `count`、`files_scanned` 和截断/索引提示；此时 `NodeLimit`
+按文件数计数，省略匹配行内容、上下文和标签展示，URI 与标签过滤仍生效。
+该字段的零值保持普通 grep 请求不变。
+
 ## 请求级配置
 
 复用基础 client，并为每个业务请求派生轻量视图，用于日志串联或在 `trusted` / 网关透传场景下按请求切换 `User` 和 `ActorPeerID`：

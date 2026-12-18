@@ -2391,6 +2391,11 @@ async def grep(
         Field(description=_INCLUDE_TAGS_DESCRIPTION),
     ] = False,
     strict: bool = False,
+    *,
+    files_with_matches: Annotated[
+        bool,
+        Field(description="Return unique matching file URIs instead of matching lines."),
+    ] = False,
 ) -> str:
     """Search content in viking:// files using regex patterns (like grep).
 
@@ -2398,6 +2403,9 @@ async def grep(
     when available, to help choose full or partial reads. Unknown sizes are omitted.
 
     Multiple patterns are searched concurrently, each with its own node_limit.
+    With files_with_matches=true, return each matching file URI once across
+    patterns, count files toward each pattern's limit, and omit line content
+    and tag display. Tag filters still apply.
     If a pattern reaches the limit, more matches may exist. Increase node_limit
     or narrow the pattern or URI to check. Candidate search may also be capped
     before regex matching. Use search for semantic retrieval.
@@ -2415,8 +2423,11 @@ async def grep(
     resolved_uri = _resolve_mcp_workspace_uri(uri, ctx)
     patterns = [pattern] if isinstance(pattern, str) else pattern
     semaphore = asyncio.Semaphore(10)
+    output_options = {"files_with_matches": True} if files_with_matches else {}
 
-    async def _grep_one(p: str) -> tuple[str, list[dict], bool, bool, Optional[str], Optional[str]]:
+    async def _grep_one(
+        p: str,
+    ) -> tuple[str, list[dict] | list[str], bool, bool, Optional[str], Optional[str]]:
         async with semaphore:
             try:
                 result = await service.fs.grep(
@@ -2428,8 +2439,16 @@ async def grep(
                     tags=tags,
                     include_tags=include_tags,
                     strict=strict,
+                    **output_options,
                 )
-                matches = result.get("matches", [])
+                if files_with_matches:
+                    matches = result.get("files")
+                    if not isinstance(matches, list) or not all(
+                        isinstance(uri, str) for uri in matches
+                    ):
+                        raise ValueError("The service did not return matching file URIs")
+                else:
+                    matches = result.get("matches", [])
                 limit_reached = bool(result.get("limit_reached")) or (
                     node_limit > 0 and len(matches) >= node_limit
                 )
@@ -2472,6 +2491,9 @@ async def grep(
             notices.append(notice)
         total += len(matches)
         for m in matches:
+            if files_with_matches:
+                merged.setdefault(m, [])
+                continue
             m_uri = m.get("uri", "?")
             if m.get("size") is not None:
                 sizes_by_uri[m_uri] = m["size"]
@@ -2485,16 +2507,21 @@ async def grep(
         return _mcp_failure("grep failed for every pattern:\n" + "\n".join(failure_lines))
 
     if merged:
-        lines = [f"Found {total} match(es) across {len(patterns)} pattern(s):"]
+        if files_with_matches:
+            lines = [f"Found {len(merged)} matching file(s) across {len(patterns)} pattern(s):"]
+        else:
+            lines = [f"Found {total} match(es) across {len(patterns)} pattern(s):"]
     else:
         successful = [p for p, _, _, _, _, error in results if error is None]
         action = "returned" if notices or capped_patterns or capped_candidate_patterns else "found"
         label = "successful pattern(s)" if failures else "pattern(s)"
-        lines = [f"No matches {action} for {label}: {', '.join(successful)}"]
+        noun = "matching files" if files_with_matches else "matches"
+        lines = [f"No {noun} {action} for {label}: {', '.join(successful)}"]
     lines = notices + lines
     if capped_patterns:
+        noun = "files" if files_with_matches else "matches"
         lines.append(
-            f"Result limit reached ({node_limit} matches per pattern); more matches may exist. "
+            f"Result limit reached ({node_limit} {noun} per pattern); more {noun} may exist. "
             "Increase node_limit or narrow the scope/pattern."
         )
         lines.append(f"Capped patterns: {', '.join(capped_patterns)}")
@@ -2505,6 +2532,9 @@ async def grep(
             "Narrow the URI or read a promising file directly."
         )
     for m_uri, hits in merged.items():
+        if files_with_matches:
+            lines.append(f"\n{m_uri}")
+            continue
         hits.sort(key=lambda x: int(x[0]) if str(x[0]).isdigit() else 0)
         tag_suffix = _format_tags(tags_by_uri.get(m_uri)) if include_tags else ""
         size = sizes_by_uri.get(m_uri)

@@ -103,8 +103,11 @@ async def test_grep_displays_file_size_once_across_patterns(size):
     _install(grep)
     out = await mcp_endpoint.grep(uri=URI, pattern=["x", "y"])
 
-    label = f"{size} bytes" if size is not None else "unknown"
-    assert out.count(f"{URI}/a.md (size={label})") == 1
+    assert out.count(f"{URI}/a.md") == 1
+    if size is not None:
+        assert f"{URI}/a.md (size={size} bytes)" in out
+    else:
+        assert "(size=" not in out
     assert "L1 [x]: x" in out
     assert "L1 [y]: y" in out
 
@@ -197,3 +200,81 @@ async def test_grep_reports_matches_limits_and_errors_for_separate_patterns():
     assert "L3 [complete]: hit" in out
     assert "Capped patterns: capped\n" in out
     assert "Patterns that could not be searched:\n  broken: RuntimeError: boom" in out
+
+
+@pytest.mark.asyncio
+async def test_grep_matching_files_accepts_tool_argument_and_deduplicates_patterns():
+    async def grep(uri, pattern, **kwargs):
+        assert kwargs["files_with_matches"] is True
+        assert kwargs["node_limit"] == 2
+        assert kwargs["tags"] == ["team=search"]
+        return {"files": [f"{URI}/shared.md", f"{URI}/{pattern}.md"], "count": 2}
+
+    _install(grep)
+    result = await mcp_endpoint.mcp.call_tool(
+        "grep",
+        {
+            "uri": URI,
+            "pattern": ["x", "y"],
+            "files_with_matches": True,
+            "node_limit": 2,
+            "tags": ["team=search"],
+            "include_tags": True,
+        },
+    )
+    assert isinstance(result, CallToolResult) and not result.is_error
+    out = result.content[0].text
+    assert out.startswith("Found 3 matching file(s) across 2 pattern(s):")
+    assert out.count(f"{URI}/shared.md") == 1
+    assert "2 files per pattern" in out
+    assert "L1" not in out and "team=search" not in out
+
+
+@pytest.mark.asyncio
+async def test_grep_matching_files_preserves_failures_notices_and_backend_limits():
+    async def grep(uri, pattern, **kwargs):
+        if pattern == "broken":
+            raise PermissionDeniedError("access denied")
+        if pattern == "capped":
+            return {
+                "files": [],
+                "limit_reached": True,
+                "candidate_limit_reached": True,
+                "notice": "index-based candidate retrieval",
+            }
+        return {"files": [f"{URI}/visible.md"]}
+
+    _install(grep)
+    out = await mcp_endpoint.grep(
+        uri=URI, pattern=["complete", "capped", "broken"], files_with_matches=True
+    )
+    assert out.startswith("index-based candidate retrieval\nFound 1 matching file(s)")
+    assert f"{URI}/visible.md" in out
+    assert "Capped patterns: capped\n" in out
+    assert "Candidate search may have been capped for pattern(s): capped." in out
+    assert "broken: PERMISSION_DENIED: access denied" in out
+
+
+@pytest.mark.asyncio
+async def test_grep_matching_files_zero_limit_is_a_successful_empty_result():
+    async def grep(uri, pattern, **kwargs):
+        assert kwargs["node_limit"] == 0 and kwargs["files_with_matches"] is True
+        return {"files": [], "count": 0}
+
+    _install(grep)
+    out = await mcp_endpoint.grep(uri=URI, pattern="empty", node_limit=0, files_with_matches=True)
+    assert out == "No matching files found for pattern(s): empty"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", [{"matches": []}, {"files": [{"uri": URI}]}])
+async def test_grep_matching_files_rejects_an_unsupported_result(response):
+    async def grep(uri, pattern, **kwargs):
+        return response
+
+    _install(grep)
+    result = await mcp_endpoint.mcp.call_tool(
+        "grep", {"uri": URI, "pattern": "needle", "files_with_matches": True}
+    )
+    assert isinstance(result, CallToolResult) and result.is_error
+    assert "ValueError: The service did not return matching file URIs" in result.content[0].text

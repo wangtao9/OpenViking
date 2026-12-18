@@ -41,6 +41,12 @@ Node.js 中存在的本地文件路径会自动上传，目录会先压缩后上
 
 `client.grep(uri, pattern)` 保留每条命中的 `size`，表示解密后完整文件的字节数。大小未知时为 `null`，旧版服务可能省略字段，可据此选择全文或局部读取。
 
+使用 `client.grep(uri, pattern, { filesWithMatches: true, nodeLimit: 20 })`
+先发现匹配文件。结果的 `files` 包含去重的 URI 字符串，并保留 `count`、
+`files_scanned` 以及截断/索引提示。此时 `nodeLimit` 按文件数计数，省略匹配行、
+上下文和标签展示，URI 与标签过滤仍生效。省略 `filesWithMatches` 或设为
+`false` 时，仍发送普通匹配行请求。
+
 如果只希望入库并生成向量、不走 VLM 语义理解，可以给 `addResource` 传 `processingMode: "vectors_only"`。该模式会写入/同步资源树并向量化当前文件，但不会生成或刷新 `.abstract.md` / `.overview.md`。
 
 ```ts

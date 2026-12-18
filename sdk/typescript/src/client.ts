@@ -670,6 +670,7 @@ export class OpenVikingClient {
           ? normalizeURI(options.excludeUri)
           : undefined,
         tags: options.tags,
+        files_with_matches: options.filesWithMatches || undefined,
         include_tags: options.includeTags || undefined,
       }),
     });

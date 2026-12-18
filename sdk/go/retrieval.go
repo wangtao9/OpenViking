@@ -188,6 +188,9 @@ func (c *Client) grep(ctx context.Context, uri any, pattern string, opts *GrepOp
 	if opts.Tags != nil {
 		payload["tags"] = opts.Tags
 	}
+	if opts.FilesWithMatches {
+		payload["files_with_matches"] = true
+	}
 	if opts.IncludeTags {
 		payload["include_tags"] = true
 	}

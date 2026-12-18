@@ -43,6 +43,13 @@ Existing local file paths are uploaded automatically, and local directories are 
 
 `client.grep(uri, pattern)` preserves each match's `size`: the complete file size in bytes after decryption. Unknown sizes are `null`; older servers may omit the field. Use it to choose full or partial reads.
 
+Use `client.grep(uri, pattern, { filesWithMatches: true, nodeLimit: 20 })`
+to discover matching files first. The result contains unique URI strings in
+`files`, plus `count`, `files_scanned`, and any truncation/index notices.
+`nodeLimit` counts files in this mode; matching lines, context, and tag display
+are omitted, while URI and tag filters still apply. Omitted or false
+`filesWithMatches` retains ordinary matching-line requests.
+
 To ingest content without VLM semantic understanding, pass `processingMode: "vectors_only"` to `addResource`. This writes or syncs the resource tree and vectorizes current files, but does not generate or refresh `.abstract.md` / `.overview.md`.
 
 ```ts

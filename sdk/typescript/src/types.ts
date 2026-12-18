@@ -321,6 +321,8 @@ export interface GrepOptions {
   levelLimit?: number;
   excludeUri?: string;
   tags?: string[];
+  /** Return unique file URIs; nodeLimit counts files instead of matching lines. */
+  filesWithMatches?: boolean;
   includeTags?: boolean;
 }
 /** File glob options. */

@@ -58,6 +58,15 @@ tenant identity through OpenViking headers.
 
 This SDK does not implement legacy `agent_id` compatibility.
 
+## Matching Files
+
+Use `client.Grep(ctx, uri, pattern, &openviking.GrepOptions{FilesWithMatches: true})`
+to return unique matching file URIs in `files`. `GrepMulti` accepts the same
+option for multiple URI scopes. The response retains `count`, `files_scanned`,
+and any truncation/index notices; `NodeLimit` counts files in this mode.
+Matching-line content, context, and tag display are omitted, while URI and tag
+filters still apply. The zero value leaves ordinary grep requests unchanged.
+
 ## Request-Scoped Options
 
 Reuse the base client and derive a lightweight view for each incoming business

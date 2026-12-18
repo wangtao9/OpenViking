@@ -19,3 +19,27 @@ Open only the relevant guide for details. Paths are relative to this file.
 - **Asynchronous tasks** — use `ov task list` to find a task ID and `ov task status <task-id>` to check progress. If the user requests cancellation, run `ov task cancel <task-id>` and check the status again. A task marked `cancelling` is still stopping.
 - **Watch** — list automatic refresh subscriptions with `ov task watch ls`. Use `ov task watch pause <task-or-uri>` to suspend updates or `ov task watch rm <task-or-uri>` to cancel a subscription. Both keep the resource.
 - **Service status** — run `ov -o json system status` and report whether the service is initialized.
+
+## Content pattern search
+
+For a content pattern, start by listing matching files with
+`ov grep "pattern" --uri viking://resources -l -n 20`.
+`-l` / `--files-with-matches` returns each matching file URI once and makes
+`-n` count files. Human output prints one URI per line; use
+`ov -o json grep "pattern" --uri viking://resources -l -n 20` to retain
+`files`, `count`, `files_scanned`, and truncation or index notices.
+File mode omits matching lines, context, and tag display; URI and tag filters
+still apply.
+
+Then inspect matching lines in a selected file with
+`ov grep "pattern" --uri <file-uri> -b 2 -a 2`, or read it with
+`ov read <file-uri>`. `-b` and `-a` request context before and after each hit.
+Add `--strict` when direct filesystem scanning is needed; file mode otherwise
+keeps the normal grep engine selection. A capped or index-based result may be
+incomplete, so narrow the URI or inspect a promising file before concluding
+that content is absent.
+
+If the host exposes MCP `grep` with `files_with_matches`, prefer that tool for
+ordinary content search. Set `files_with_matches=true` to discover file URIs
+and use the usual grep or read tool to inspect content. MCP searches multiple
+patterns with a separate `node_limit` for each, counting files in file mode.

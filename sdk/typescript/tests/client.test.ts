@@ -27,6 +27,52 @@ const ok = (result: unknown) =>
   });
 
 describe("OpenVikingClient", () => {
+  it.each([undefined, false, true])(
+    "grep forwards matching-file mode %s and preserves response metadata",
+    async (filesWithMatches) => {
+      const result = filesWithMatches
+        ? {
+            files: ["viking://resources/a.md"],
+            count: 1,
+            files_scanned: 3,
+            limit_reached: true,
+            notice: "index-based candidate retrieval",
+          }
+        : { matches: [{ uri: "viking://resources/a.md", size: 128 }] };
+      const fetcher = vi
+        .fn<typeof fetch>()
+        .mockImplementation(async () => ok(result));
+      const client = new OpenVikingClient({
+        baseUrl: "https://example.com",
+        fetch: fetcher,
+      });
+      for (const scope of ["resources", ["resources", "resources/sub"]]) {
+        const actual = await client.grep(scope, "needle", {
+          ...(filesWithMatches === undefined ? {} : { filesWithMatches }),
+          nodeLimit: 2,
+          tags: ["team=search"],
+          excludeUri: "resources/private",
+        });
+        expect(actual).toEqual(result);
+        const [url, init] = fetcher.mock.calls.at(-1)!;
+        expect(String(url)).toBe("https://example.com/api/v1/search/grep");
+        const body = JSON.parse(String(init?.body));
+        expect(body.uri).toEqual(
+          Array.isArray(scope)
+            ? ["viking://resources", "viking://resources/sub"]
+            : "viking://resources",
+        );
+        expect(body.exclude_uri).toBe("viking://resources/private");
+        expect(body.tags).toEqual(["team=search"]);
+        expect(body.node_limit).toBe(2);
+        if (filesWithMatches) {
+          expect(body.files_with_matches).toBe(true);
+        } else {
+          expect(body).not.toHaveProperty("files_with_matches");
+        }
+      }
+    },
+  );
   it("addMCP preserves the native connection payload", async () => {
     const fetcher = vi
       .fn<typeof fetch>()
