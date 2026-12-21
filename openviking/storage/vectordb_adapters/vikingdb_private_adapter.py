@@ -110,8 +110,7 @@ class VikingDBPrivateCollectionAdapter(CollectionAdapter):
             self._collection_meta, index
         )
         configured = any(
-            field.get("FieldName") == "acl_grants"
-            and field.get("InheritanceMode") == "union_with_reset"
+            field.get("FieldName") == "acl_grants" and "ResetWhen" in field
             for field in self._collection_meta.get("Fields", [])
         )
         model = index.get("FieldInheritanceModel", {}) if isinstance(index, dict) else {}
@@ -119,7 +118,7 @@ class VikingDBPrivateCollectionAdapter(CollectionAdapter):
             configured |= any(
                 isinstance(field, dict)
                 and field.get("field_name") == "acl_grants"
-                and field.get("inheritance_mode") == "union_with_reset"
+                and "reset_when" in field
                 for field in model["inheritance_fields"]
             )
         if (self._native_acl_was_enabled or configured) and not supported:

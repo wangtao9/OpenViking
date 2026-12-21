@@ -105,7 +105,13 @@ def test_native_capability_requires_ready_matching_model_and_canonical_records()
         "ready": True,
         "canonical_acl_records": True,
         "inheritance_path_field": "uri",
-        "inheritance_fields": [NATIVE_ACL_INHERITANCE],
+        "inheritance_fields": [
+            {
+                "field_name": "acl_grants",
+                "inheritance_mode": "union",
+                "reset_when": {"field_name": "acl_mode", "equals": "restricted"},
+            }
+        ],
     }
     assert not supports_native_acl_model(collection, {})
     assert supports_native_acl_model(collection, {"FieldInheritanceModel": model})
@@ -118,6 +124,19 @@ def test_native_capability_requires_ready_matching_model_and_canonical_records()
     ):
         assert not supports_native_acl_model(
             collection, {"FieldInheritanceModel": {**model, key: value}}
+        )
+    for field in (
+        {"field_name": "acl_grants", "inheritance_mode": "union"},
+        {"field_name": "acl_grants", "inheritance_mode": "union", "reset_when": None},
+        {"field_name": "acl_grants", "inheritance_mode": "union", "reset_when": {}},
+        {
+            "field_name": "acl_grants",
+            "inheritance_mode": "union_with_reset",
+            "reset_when": {"field_name": "acl_mode", "equals": "restricted"},
+        },
+    ):
+        assert not supports_native_acl_model(
+            collection, {"FieldInheritanceModel": {**model, "inheritance_fields": [field]}}
         )
 
 

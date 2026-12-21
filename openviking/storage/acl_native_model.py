@@ -4,7 +4,7 @@ from typing import Any
 
 NATIVE_ACL_INHERITANCE = {
     "field_name": "acl_grants",
-    "inheritance_mode": "union_with_reset",
+    "inheritance_mode": "union",
     "reset_when": {"field_name": "acl_mode", "equals": "restricted"},
 }
 
