@@ -129,6 +129,14 @@ def test_native_capability_requires_ready_matching_model_and_canonical_records()
         {"field_name": "acl_grants", "inheritance_mode": "union"},
         {"field_name": "acl_grants", "inheritance_mode": "union", "reset_when": None},
         {"field_name": "acl_grants", "inheritance_mode": "union", "reset_when": {}},
+        *(
+            {
+                "field_name": "acl_grants",
+                "inheritance_mode": "union",
+                "reset_when": {"field_name": "acl_mode", "equals": value},
+            }
+            for value in (0, 1, False, True, "inherit")
+        ),
         {
             "field_name": "acl_grants",
             "inheritance_mode": "union_with_reset",
