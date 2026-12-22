@@ -1,6 +1,131 @@
 use super::*;
 
 #[test]
+fn grep_logs_per_invocation_cache_counts_through_common_formatter() {
+    use ragfs::core::plugin::ServicePlugin;
+    use ragfs::core::types::{ConfigValue, GrepContentCallback, GrepOptions, PluginConfig};
+    use ragfs::plugins::localfs::LocalFSPlugin;
+
+    let root = std::env::temp_dir().join(format!("ragfs-grep-log-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let log_path = root.join("capture.log");
+    let writer = SharedFileWriter {
+        file: Arc::new(Mutex::new(
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .unwrap(),
+        )),
+    };
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(Level::INFO)
+        .event_format(CommonLogFormat)
+        .with_writer(move || writer.clone())
+        .finish();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    tracing::subscriber::with_default(subscriber, || {
+        runtime.block_on(async {
+            let data = root.join("data");
+            std::fs::create_dir(&data).unwrap();
+            for i in 0..4 {
+                std::fs::write(data.join(format!("file{i}")), "body\n").unwrap();
+            }
+            std::fs::write(data.join("large"), vec![b'x'; 8193]).unwrap();
+            let params = HashMap::from([
+                (
+                    "local_dir".into(),
+                    ConfigValue::String(data.display().to_string()),
+                ),
+                ("parallel_grep".into(), ConfigValue::Bool(true)),
+                ("grep_cache_ttl_seconds".into(), ConfigValue::Int(180)),
+            ]);
+            let fs = LocalFSPlugin::new()
+                .initialize(PluginConfig::single_backend(
+                    "localfs",
+                    "/local",
+                    params.clone(),
+                ))
+                .await
+                .unwrap();
+            let options = GrepOptions {
+                recursive: true,
+                ..Default::default()
+            };
+            fs.grep("/", "absent", options).await.unwrap();
+            let (a, b) = tokio::join!(
+                fs.grep("/", "body", options),
+                fs.grep("/", "absent", options),
+            );
+            assert_eq!(a.unwrap().count, 4);
+            assert_eq!(b.unwrap().count, 0);
+            fs.grep(
+                "/",
+                "body",
+                GrepOptions {
+                    node_limit: Some(0),
+                    ..options
+                },
+            )
+            .await
+            .unwrap();
+            assert!(fs.grep("/", "[", options).await.is_err());
+            let callbacks: [GrepContentCallback; 1] = [Arc::new(|_, bytes| Ok(bytes))];
+            fs.grep(
+                "/",
+                "body",
+                GrepOptions {
+                    content_callbacks: &callbacks,
+                    ..options
+                },
+            )
+            .await
+            .unwrap();
+            let mut params = params;
+            params.insert("grep_cache_ttl_seconds".into(), ConfigValue::Int(0));
+            let disabled = LocalFSPlugin::new()
+                .initialize(PluginConfig::single_backend("localfs", "/local", params))
+                .await
+                .unwrap();
+            disabled.grep("/", "body", options).await.unwrap();
+        })
+    });
+    let content = std::fs::read_to_string(&log_path).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    let logs = content
+        .lines()
+        .filter(|line| line.contains("grep cache summary"))
+        .collect::<Vec<_>>();
+    assert_eq!(logs.len(), 7);
+    assert!(logs[0].contains("cache_hits=0 cache_misses=5"));
+    assert!(logs[0].contains("cache_hit_rate=0.0"));
+    for log in &logs[1..3] {
+        assert!(log.contains("cache_hit_rate=0.8 cache_hits=4 cache_misses=1"));
+    }
+    assert!(logs[3].contains("cache_status=\"no_lookups\""));
+    assert!(logs[4].contains("failed=true"));
+    assert!(logs[5].contains("cache_status=\"bypassed\""));
+    assert!(logs[6].contains("cache_enabled=false"));
+    assert!(logs[6].contains("cache_status=\"disabled\""));
+    for log in &logs[3..] {
+        assert!(log.contains("cache_hits=0 cache_misses=0"));
+        assert!(!log.contains("cache_hit_rate="));
+    }
+    let ids = logs
+        .iter()
+        .map(|line| {
+            line.split_whitespace()
+                .find(|field| field.starts_with("grep_id="))
+                .unwrap()
+        })
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(ids.len(), 7);
+}
+
+#[test]
 fn logging_timestamp_uses_utc_milliseconds() {
     assert_eq!(
         log_timestamp(UNIX_EPOCH + std::time::Duration::from_millis(12)),

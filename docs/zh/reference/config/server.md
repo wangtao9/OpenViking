@@ -296,7 +296,7 @@ openviking-server --config /path/to/ov.conf
     <tr>
       <td class="ov-key"><code>grep_cache_ttl_seconds</code></td>
       <td class="ov-def"><code>0</code></td>
-      <td>设为 <code>180</code> 或 <code>600</code> 等正整数，可让 <code>local</code> 和 <code>local_to_nas</code> 的原生 grep 在多次搜索间复用已完整读取的文件内容。命中时跳过文件打开，有效期从首次读取起算，命中不续期。期间修改文件内容或收紧文件系统读权限，grep 仍可能使用旧内容，最长为一个 TTL。使用内容回调的 grep 绕过此缓存。</td>
+      <td>设为 <code>180</code> 或 <code>600</code> 等正整数，可让 <code>local</code> 和 <code>local_to_nas</code> 的原生 grep 在多次搜索间复用已完整读取的文件内容。命中时跳过文件打开，有效期从首次读取起算，命中不续期。期间修改文件内容或收紧文件系统读权限，grep 仍可能使用旧内容，最长为一个 TTL。使用内容回调的 grep 绕过此缓存。每次原生调用输出 <code>grep cache summary</code> INFO 日志；详见<a href="../grep-cache-logging.md">缓存命中率日志</a>。</td>
     </tr>
     <tr>
       <td class="ov-key"><code>grep_cache_max_entries</code></td>

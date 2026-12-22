@@ -146,6 +146,12 @@ impl SafeLogFields {
                 | "degraded"
                 | "truncated"
                 | "payload"
+                | "grep_id"
+                | "cache_enabled"
+                | "cache_status"
+                | "cache_hits"
+                | "cache_misses"
+                | "cache_hit_rate"
         )
     }
 }

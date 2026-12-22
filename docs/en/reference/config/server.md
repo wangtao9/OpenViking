@@ -296,7 +296,7 @@ Single-host deployments use `local` file/vector storage with a unified `storage.
     <tr>
       <td class="ov-key"><code>grep_cache_ttl_seconds</code></td>
       <td class="ov-def"><code>0</code></td>
-      <td>Set to e.g. <code>180</code> or <code>600</code> seconds to reuse fully read file contents across native <code>local</code> and <code>local_to_nas</code> grep calls. Hits skip opening the file and do not extend its lifetime. Content and filesystem read permission changes can take up to the TTL to take effect for cached files. Content callbacks bypass this cache.</td>
+      <td>Set to e.g. <code>180</code> or <code>600</code> seconds to reuse fully read file contents across native <code>local</code> and <code>local_to_nas</code> grep calls. Hits skip opening the file and do not extend its lifetime. Content and filesystem read permission changes can take up to the TTL to take effect for cached files. Content callbacks bypass this cache. Each native invocation emits an INFO <code>grep cache summary</code>; see <a href="../grep-cache-logging.md">cache hit-rate logs</a>.</td>
     </tr>
     <tr>
       <td class="ov-key"><code>grep_cache_max_entries</code></td>

@@ -7,7 +7,7 @@ mod grep_cache;
 
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
-use grep_cache::{GrepCache, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_FILE_BYTES};
+use grep_cache::{GrepCache, GrepCacheStats, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_FILE_BYTES};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -558,6 +558,7 @@ impl LocalFileSystem {
         virtual_path: &str,
         pattern: &str,
         options: GrepOptions<'_>,
+        cache_stats: &GrepCacheStats,
     ) -> Result<GrepResult> {
         let options = if options.files_with_matches {
             GrepOptions {
@@ -623,6 +624,7 @@ impl LocalFileSystem {
                     limit
                 },
                 &mut out,
+                cache_stats,
             )?;
             return Ok(out);
         }
@@ -710,6 +712,7 @@ impl LocalFileSystem {
                 limit,
                 reservation.threads(),
                 &walk_error,
+                cache_stats,
             );
         }
 
@@ -753,6 +756,7 @@ impl LocalFileSystem {
                 options,
                 file_limit,
                 &mut out,
+                cache_stats,
             )?;
         }
 
@@ -792,6 +796,7 @@ impl LocalFileSystem {
         limit: usize,
         threads: usize,
         walk_error: &(impl Fn(&ignore::Error) -> Option<Error> + Sync),
+        cache_stats: &GrepCacheStats,
     ) -> Result<GrepResult> {
         builder.threads(threads);
         let shared = Arc::new(Mutex::new(GrepResult::new()));
@@ -856,6 +861,7 @@ impl LocalFileSystem {
                     options,
                     remaining,
                     &mut local,
+                    cache_stats,
                 ) {
                     shared_error.lock().unwrap().get_or_insert(err);
                     return WalkState::Quit;
@@ -898,6 +904,7 @@ impl LocalFileSystem {
         options: GrepOptions<'_>,
         limit: usize,
         result: &mut GrepResult,
+        cache_stats: &GrepCacheStats,
     ) -> Result<()> {
         if !options.content_callbacks.is_empty() {
             let name = file_path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
@@ -923,10 +930,11 @@ impl LocalFileSystem {
             result.matches.extend(matches);
             return Ok(());
         }
-        let cached = self
-            .grep_cache
-            .as_ref()
-            .and_then(|cache| cache.get(file_path));
+        let cached = self.grep_cache.as_ref().and_then(|cache| {
+            let bytes = cache.get(file_path);
+            cache_stats.record(bytes.is_some());
+            bytes
+        });
         let matches_start = result.matches.len();
         let count_start = result.count;
         let searcher = searcher.get_or_insert_with(|| {
@@ -1609,45 +1617,56 @@ impl FileSystem for LocalFileSystem {
         pattern: &str,
         options: GrepOptions<'_>,
     ) -> Result<GrepResult> {
-        // Fast-path: requesting 0 matches should return immediately without touching disk or spawning processes.
-        if options.node_limit == Some(0) {
-            return Ok(GrepResult::new());
-        }
+        let cache_stats = Arc::new(GrepCacheStats::default());
+        let result = async {
+            // Fast-path: requesting 0 matches should return immediately without touching disk or spawning processes.
+            if options.node_limit == Some(0) {
+                return Ok(GrepResult::new());
+            }
 
-        if !self.resolve_path(path)?.exists() {
-            return Err(Error::NotFound(path.to_string()));
-        }
-        let pattern_owned = pattern.to_string();
-        let path_owned = path.to_string();
-        let mount = self.clone();
-        let exclude_owned = options.exclude_path.map(str::to_string);
-        let recursive = options.recursive;
-        let case_insensitive = options.case_insensitive;
-        let node_limit = options.node_limit;
-        let level_limit = options.level_limit;
-        let before_context = options.before_context;
-        let after_context = options.after_context;
-        let max_threads = options.max_threads;
-        let callbacks = options.content_callbacks.to_vec();
-        let files_with_matches = options.files_with_matches;
+            if !self.resolve_path(path)?.exists() {
+                return Err(Error::NotFound(path.to_string()));
+            }
+            let pattern_owned = pattern.to_string();
+            let path_owned = path.to_string();
+            let mount = self.clone();
+            let exclude_owned = options.exclude_path.map(str::to_string);
+            let recursive = options.recursive;
+            let case_insensitive = options.case_insensitive;
+            let node_limit = options.node_limit;
+            let level_limit = options.level_limit;
+            let before_context = options.before_context;
+            let after_context = options.after_context;
+            let max_threads = options.max_threads;
+            let callbacks = options.content_callbacks.to_vec();
+            let files_with_matches = options.files_with_matches;
 
-        // Directory walking and file reads are blocking I/O.
-        Self::run_blocking_fs(move || {
-            let options = GrepOptions {
-                recursive,
-                case_insensitive,
-                exclude_path: exclude_owned.as_deref(),
-                files_with_matches,
-                before_context,
-                after_context,
-                node_limit,
-                level_limit,
-                max_threads,
-                content_callbacks: &callbacks,
-            };
-            mount.grep_via_libs(&path_owned, &pattern_owned, options)
-        })
-        .await
+            // Directory walking and file reads are blocking I/O.
+            let worker_stats = Arc::clone(&cache_stats);
+            Self::run_blocking_fs(move || {
+                let options = GrepOptions {
+                    recursive,
+                    case_insensitive,
+                    exclude_path: exclude_owned.as_deref(),
+                    files_with_matches,
+                    before_context,
+                    after_context,
+                    node_limit,
+                    level_limit,
+                    max_threads,
+                    content_callbacks: &callbacks,
+                };
+                mount.grep_via_libs(&path_owned, &pattern_owned, options, &worker_stats)
+            })
+            .await
+        }
+        .await;
+        cache_stats.log(
+            self.grep_cache.is_some(),
+            !options.content_callbacks.is_empty(),
+            result.is_err(),
+        );
+        result
     }
 
     /// Return one glob page in local stable DFS order without building the full directory tree first.
@@ -2583,7 +2602,9 @@ mod tests {
             content_callbacks: &[callback],
             ..Default::default()
         };
-        let result = fs.grep_via_libs("/", "hit", options).unwrap();
+        let result = fs
+            .grep_via_libs("/", "hit", options, &GrepCacheStats::default())
+            .unwrap();
         assert_eq!(result.count, 1);
     }
 

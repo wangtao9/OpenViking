@@ -2,6 +2,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -9,6 +10,69 @@ use lru::LruCache;
 
 pub(super) const DEFAULT_MAX_ENTRIES: usize = 20000;
 pub(super) const DEFAULT_MAX_FILE_BYTES: usize = 8192;
+
+/// Counters owned by one grep invocation and shared only with its walk workers.
+#[derive(Default)]
+pub(super) struct GrepCacheStats {
+    hits: AtomicUsize,
+    misses: AtomicUsize,
+}
+
+impl GrepCacheStats {
+    pub(super) fn record(&self, hit: bool) {
+        let counter = if hit { &self.hits } else { &self.misses };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn snapshot(&self) -> (usize, usize, Option<f64>) {
+        let hits = self.hits.load(Ordering::Relaxed);
+        let misses = self.misses.load(Ordering::Relaxed);
+        let total = hits + misses;
+        (
+            hits,
+            misses,
+            (total > 0).then(|| hits as f64 / total as f64),
+        )
+    }
+
+    pub(super) fn log(&self, enabled: bool, callbacks: bool, failed: bool) {
+        let (hits, misses, rate) = self.snapshot();
+        let status = if !enabled {
+            "disabled"
+        } else if callbacks {
+            "bypassed"
+        } else if rate.is_none() {
+            "no_lookups"
+        } else {
+            "active"
+        };
+        let grep_id = uuid::Uuid::new_v4().to_string();
+        if let Some(rate) = rate {
+            tracing::info!(
+                operation = "grep",
+                grep_id,
+                cache_enabled = enabled,
+                cache_status = status,
+                cache_hits = hits,
+                cache_misses = misses,
+                cache_hit_rate = rate,
+                failed,
+                "grep cache summary",
+            );
+        } else {
+            tracing::info!(
+                operation = "grep",
+                grep_id,
+                cache_enabled = enabled,
+                cache_status = status,
+                cache_hits = hits,
+                cache_misses = misses,
+                failed,
+                "grep cache summary",
+            );
+        }
+    }
+}
 
 pub(super) struct GrepCache {
     ttl: Duration,
@@ -92,6 +156,24 @@ impl Read for CaptureReader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invocation_counters_are_independent_and_thread_safe() {
+        let stats = GrepCacheStats::default();
+        assert_eq!(stats.snapshot(), (0, 0, None));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..100 {
+                        stats.record(true);
+                        stats.record(false);
+                    }
+                });
+            }
+        });
+        assert_eq!(stats.snapshot(), (400, 400, Some(0.5)));
+        assert_eq!(GrepCacheStats::default().snapshot(), (0, 0, None));
+    }
 
     #[test]
     fn only_complete_successful_small_reads_are_cached() {
