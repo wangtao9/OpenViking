@@ -513,6 +513,20 @@ class AGFSConfig(BaseModel):
         description="Lifetime in seconds of file contents cached by native LocalFS grep. "
         "Zero disables caching. Updates can take up to the TTL to appear in grep.",
     )
+    grep_cache_max_entries: int = Field(
+        default=20000,
+        gt=0,
+        le=2**63 - 1,
+        strict=True,
+        description="Maximum number of cached grep files per LocalFS mount.",
+    )
+    grep_cache_max_file_bytes: int = Field(
+        default=8192,
+        gt=0,
+        le=2**63 - 1,
+        strict=True,
+        description="Maximum file size in bytes eligible for native grep caching.",
+    )
 
     queue_db_path: Optional[str] = Field(
         default=None,

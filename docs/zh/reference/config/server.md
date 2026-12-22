@@ -283,7 +283,7 @@ openviking-server --config /path/to/ov.conf
       <td>本地数据根目录</td>
     </tr>
     <tr>
-      <td class="ov-group" rowspan="10"><code>storage.agfs</code></td>
+      <td class="ov-group" rowspan="12"><code>storage.agfs</code></td>
       <td class="ov-key"><code>backend</code></td>
       <td class="ov-def"><code>"local"</code></td>
       <td><code>"local"</code>、<code>"local_to_nas"</code>（NAS 并行 grep）、<code>"s3"</code>、<code>"memory"</code></td>
@@ -296,7 +296,17 @@ openviking-server --config /path/to/ov.conf
     <tr>
       <td class="ov-key"><code>grep_cache_ttl_seconds</code></td>
       <td class="ov-def"><code>0</code></td>
-      <td>设为 <code>180</code> 或 <code>600</code> 等正整数，可让 <code>local</code> 和 <code>local_to_nas</code> 的原生 grep 在多次搜索间复用文件内容。每个挂载最多缓存 4096 个已完整读取、大小不超过 64 KiB 的文件。命中时跳过文件打开，有效期从首次读取起算，命中不续期。期间修改文件内容或收紧文件系统读权限，grep 仍可能使用旧内容，最长为一个 TTL。使用内容回调的 grep 绕过此缓存。</td>
+      <td>设为 <code>180</code> 或 <code>600</code> 等正整数，可让 <code>local</code> 和 <code>local_to_nas</code> 的原生 grep 在多次搜索间复用已完整读取的文件内容。命中时跳过文件打开，有效期从首次读取起算，命中不续期。期间修改文件内容或收紧文件系统读权限，grep 仍可能使用旧内容，最长为一个 TTL。使用内容回调的 grep 绕过此缓存。</td>
+    </tr>
+    <tr>
+      <td class="ov-key"><code>grep_cache_max_entries</code></td>
+      <td class="ov-def"><code>20000</code></td>
+      <td>正整数：每个 LocalFS 挂载最多缓存多少个文件。容量满后按 LRU 淘汰；不同挂载、不同进程的缓存相互独立。</td>
+    </tr>
+    <tr>
+      <td class="ov-key"><code>grep_cache_max_file_bytes</code></td>
+      <td class="ov-def"><code>8192</code></td>
+      <td>正整数：允许缓存的单文件大小上限，单位为字节。更大的文件仍走流式 grep。每个挂载缓存正文的容量上限为 <code>grep_cache_max_entries × grep_cache_max_file_bytes</code>，不含路径、缓存管理结构和在途读取的内存开销。</td>
     </tr>
     <tr>
       <td class="ov-key"><code>content_cache</code></td>

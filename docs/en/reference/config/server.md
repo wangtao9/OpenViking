@@ -283,7 +283,7 @@ Single-host deployments use `local` file/vector storage with a unified `storage.
       <td>Local data root directory</td>
     </tr>
     <tr>
-      <td class="ov-group" rowspan="10"><code>storage.agfs</code></td>
+      <td class="ov-group" rowspan="12"><code>storage.agfs</code></td>
       <td class="ov-key"><code>backend</code></td>
       <td class="ov-def"><code>"local"</code></td>
       <td><code>"local"</code>, <code>"local_to_nas"</code> (parallel NAS grep), <code>"s3"</code>, <code>"memory"</code></td>
@@ -296,7 +296,17 @@ Single-host deployments use `local` file/vector storage with a unified `storage.
     <tr>
       <td class="ov-key"><code>grep_cache_ttl_seconds</code></td>
       <td class="ov-def"><code>0</code></td>
-      <td>Set to e.g. <code>180</code> or <code>600</code> seconds to reuse file contents across native <code>local</code> and <code>local_to_nas</code> grep calls. Each mount caches up to 4096 fully read files of at most 64 KiB each. Hits skip opening the file and do not extend its lifetime. Content and filesystem read permission changes can take up to the TTL to take effect for cached files. Content callbacks bypass this cache.</td>
+      <td>Set to e.g. <code>180</code> or <code>600</code> seconds to reuse fully read file contents across native <code>local</code> and <code>local_to_nas</code> grep calls. Hits skip opening the file and do not extend its lifetime. Content and filesystem read permission changes can take up to the TTL to take effect for cached files. Content callbacks bypass this cache.</td>
+    </tr>
+    <tr>
+      <td class="ov-key"><code>grep_cache_max_entries</code></td>
+      <td class="ov-def"><code>20000</code></td>
+      <td>Positive integer: maximum cached files per LocalFS mount. LRU eviction applies when full. Caches are independent across mounts and processes.</td>
+    </tr>
+    <tr>
+      <td class="ov-key"><code>grep_cache_max_file_bytes</code></td>
+      <td class="ov-def"><code>8192</code></td>
+      <td>Positive integer: maximum file size in bytes eligible for caching. Larger files still use streaming grep. The cached content limit per mount is <code>grep_cache_max_entries × grep_cache_max_file_bytes</code>, excluding keys, cache bookkeeping and in-flight reads.</td>
     </tr>
     <tr>
       <td class="ov-key"><code>content_cache</code></td>

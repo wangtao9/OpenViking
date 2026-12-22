@@ -134,6 +134,8 @@ def test_agfs_local_to_nas_enables_parallel_plugin_params(tmp_path):
     assert localfs_config["parallel_stat"] is True
     assert localfs_config["grep_respect_ignore_files"] is True
     assert localfs_config["grep_cache_ttl_seconds"] == 0
+    assert localfs_config["grep_cache_max_entries"] == 20000
+    assert localfs_config["grep_cache_max_file_bytes"] == 8192
 
 
 def test_agfs_local_backend_keeps_parallel_plugin_params_disabled_by_default(tmp_path):
@@ -148,6 +150,28 @@ def test_agfs_local_backend_keeps_parallel_plugin_params_disabled_by_default(tmp
     assert "parallel_stat" not in localfs_config
     assert localfs_config["grep_respect_ignore_files"] is True
     assert localfs_config["grep_cache_ttl_seconds"] == 0
+    assert localfs_config["grep_cache_max_entries"] == 20000
+    assert localfs_config["grep_cache_max_file_bytes"] == 8192
+
+
+@pytest.mark.parametrize("backend", ["local", "local_to_nas"])
+def test_agfs_grep_cache_capacity_is_forwarded(backend, tmp_path):
+    config = AGFSConfig(
+        backend=backend,
+        grep_cache_ttl_seconds=180,
+        grep_cache_max_entries=1024,
+        grep_cache_max_file_bytes=32768,
+    )
+    plugins = _generate_plugin_config(config, tmp_path)
+    assert plugins["localfs"]["config"]["grep_cache_max_entries"] == 1024
+    assert plugins["localfs"]["config"]["grep_cache_max_file_bytes"] == 32768
+
+
+@pytest.mark.parametrize("field", ["grep_cache_max_entries", "grep_cache_max_file_bytes"])
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, "4096", 2**63])
+def test_agfs_grep_cache_capacity_rejects_invalid_values(field, value):
+    with pytest.raises(ValueError, match=field):
+        AGFSConfig(**{field: value})
 
 
 @pytest.mark.parametrize("backend", ["local", "local_to_nas"])

@@ -7,7 +7,7 @@ mod grep_cache;
 
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
-use grep_cache::GrepCache;
+use grep_cache::{GrepCache, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_FILE_BYTES};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3054,10 +3054,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_grep_cache_configured_file_size_and_validation() {
+        let dir = TempDir::new().unwrap();
+        write_file(dir.path(), "cache-size.txt", "hit\n");
+        let params = HashMap::from([
+            (
+                "local_dir".into(),
+                ConfigValue::String(dir.path().display().to_string()),
+            ),
+            ("grep_cache_ttl_seconds".into(), ConfigValue::Int(180)),
+            ("grep_cache_max_entries".into(), ConfigValue::Int(1)),
+        ]);
+        for max_file_bytes in [3, 4] {
+            write_file(dir.path(), "cache-size.txt", "hit\n");
+            let mut params = params.clone();
+            params.insert(
+                "grep_cache_max_file_bytes".into(),
+                ConfigValue::Int(max_file_bytes),
+            );
+            let plugin = LocalFSPlugin::new();
+            let config = PluginConfig::single_backend("localfs", "/local", params);
+            plugin.validate(&config).await.unwrap();
+            let fs = plugin.initialize(config).await.unwrap();
+            fs.grep("/", "absent", GrepOptions::default())
+                .await
+                .unwrap();
+            write_file(dir.path(), "cache-size.txt", "new\n");
+            let out = fs.grep("/", "hit", GrepOptions::default()).await.unwrap();
+            assert_eq!(out.count, usize::from(max_file_bytes == 4));
+        }
+        for name in ["grep_cache_max_entries", "grep_cache_max_file_bytes"] {
+            for value in [
+                ConfigValue::Int(0),
+                ConfigValue::Int(-1),
+                ConfigValue::Bool(true),
+                ConfigValue::String("4096".into()),
+            ] {
+                let mut params = params.clone();
+                params.insert(name.into(), value);
+                let config = PluginConfig::single_backend("localfs", "/local", params);
+                let plugin = LocalFSPlugin::new();
+                assert!(plugin.validate(&config).await.is_err());
+                assert!(plugin.initialize(config).await.is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_grep_cache_reads_again_after_ttl() {
         let (dir, mut fs) = localfs();
         let ttl = Duration::from_millis(20);
-        fs.grep_cache = Some(Arc::new(GrepCache::new(ttl)));
+        fs.grep_cache = Some(Arc::new(GrepCache::new(
+            ttl,
+            DEFAULT_MAX_ENTRIES,
+            DEFAULT_MAX_FILE_BYTES,
+        )));
         write_file(dir.path(), "cache-expiry.txt", "old\n");
         let cold = fs.grep("/", "old", GrepOptions::default()).await.unwrap();
         assert_eq!(cold.count, 1);
@@ -3331,7 +3382,30 @@ impl LocalFSPlugin {
                     "0",
                     "Lifetime of file contents cached by ordinary grep, in seconds (0 disables caching)",
                 ),
+                ConfigParameter::optional(
+                    "grep_cache_max_entries",
+                    "int",
+                    "20000",
+                    "Maximum number of cached grep files per LocalFS mount (positive integer)",
+                ),
+                ConfigParameter::optional(
+                    "grep_cache_max_file_bytes",
+                    "int",
+                    "8192",
+                    "Maximum file size in bytes eligible for grep caching (positive integer)",
+                ),
             ],
+        }
+    }
+
+    fn grep_cache_limit(config: &PluginConfig, name: &str, default: usize) -> Result<usize> {
+        match config.params.get(name) {
+            None => Ok(default),
+            Some(value) => value
+                .as_int()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n > 0)
+                .ok_or_else(|| Error::config(format!("{name} must be a positive integer"))),
         }
     }
 }
@@ -3375,6 +3449,8 @@ CONFIGURATION:
     parallel_stat = true
     grep_respect_ignore_files = false
     grep_cache_ttl_seconds = 180
+    grep_cache_max_entries = 20000
+    grep_cache_max_file_bytes = 8192
 
   Multiple local mounts:
   [plugins.localfs_home]
@@ -3457,6 +3533,8 @@ VERSION: 1.0.0
                 ));
             }
         }
+        Self::grep_cache_limit(config, "grep_cache_max_entries", DEFAULT_MAX_ENTRIES)?;
+        Self::grep_cache_limit(config, "grep_cache_max_file_bytes", DEFAULT_MAX_FILE_BYTES)?;
 
         Ok(())
     }
@@ -3502,8 +3580,16 @@ VERSION: 1.0.0
             .get("grep_cache_ttl_seconds")
             .and_then(ConfigValue::as_int)
             .unwrap_or(0);
+        let max_entries =
+            Self::grep_cache_limit(&config, "grep_cache_max_entries", DEFAULT_MAX_ENTRIES)?;
+        let max_file_bytes =
+            Self::grep_cache_limit(&config, "grep_cache_max_file_bytes", DEFAULT_MAX_FILE_BYTES)?;
         if ttl > 0 {
-            fs.grep_cache = Some(Arc::new(GrepCache::new(Duration::from_secs(ttl as u64))));
+            fs.grep_cache = Some(Arc::new(GrepCache::new(
+                Duration::from_secs(ttl as u64),
+                max_entries,
+                max_file_bytes,
+            )));
         }
         Ok(Box::new(fs))
     }
