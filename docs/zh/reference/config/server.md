@@ -283,7 +283,7 @@ openviking-server --config /path/to/ov.conf
       <td>本地数据根目录</td>
     </tr>
     <tr>
-      <td class="ov-group" rowspan="9"><code>storage.agfs</code></td>
+      <td class="ov-group" rowspan="10"><code>storage.agfs</code></td>
       <td class="ov-key"><code>backend</code></td>
       <td class="ov-def"><code>"local"</code></td>
       <td><code>"local"</code>、<code>"local_to_nas"</code>（NAS 并行 grep）、<code>"s3"</code>、<code>"memory"</code></td>
@@ -292,6 +292,11 @@ openviking-server --config /path/to/ov.conf
       <td class="ov-key"><code>grep_respect_ignore_files</code></td>
       <td class="ov-def"><code>true</code></td>
       <td>普通 LocalFS grep 是否读取忽略规则。<code>local</code> 和 <code>local_to_nas</code> 默认都遵守忽略规则，<code>null</code> 按 <code>true</code> 处理。显式设为 <code>false</code> 时跳过探测，被 <code>.ignore</code>、<code>.gitignore</code> 或 Git exclude 规则排除的文件会进入搜索范围。隐藏文件过滤、搜索范围、深度限制和权限检查继续生效。</td>
+    </tr>
+    <tr>
+      <td class="ov-key"><code>grep_cache_ttl_seconds</code></td>
+      <td class="ov-def"><code>0</code></td>
+      <td>设为 <code>180</code> 或 <code>600</code> 等正整数，可让 <code>local</code> 和 <code>local_to_nas</code> 的原生 grep 在多次搜索间复用文件内容。每个挂载最多缓存 4096 个已完整读取、大小不超过 64 KiB 的文件。命中时跳过文件打开，有效期从首次读取起算，命中不续期。期间修改文件内容或收紧文件系统读权限，grep 仍可能使用旧内容，最长为一个 TTL。使用内容回调的 grep 绕过此缓存。</td>
     </tr>
     <tr>
       <td class="ov-key"><code>content_cache</code></td>

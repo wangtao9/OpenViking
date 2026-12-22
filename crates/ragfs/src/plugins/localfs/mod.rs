@@ -3,12 +3,16 @@
 //! This plugin mounts a local directory into RAGFS virtual file system,
 //! providing direct access to local files and directories.
 
+mod grep_cache;
+
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
+use grep_cache::GrepCache;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 use tokio::sync::Semaphore;
 
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
@@ -109,6 +113,7 @@ impl Sink for LocalGrepSink<'_> {
 }
 
 /// LocalFS - Local file system implementation
+#[derive(Clone)]
 pub struct LocalFileSystem {
     /// Base path of the mounted directory
     base_path: PathBuf,
@@ -116,6 +121,7 @@ pub struct LocalFileSystem {
     parallel_grep: bool,
     /// Read ignore files during ordinary grep directory traversal.
     grep_respect_ignore_files: bool,
+    grep_cache: Option<Arc<GrepCache>>,
     /// Read listing metadata in parallel for NAS-backed mounts.
     parallel_stat: bool,
 }
@@ -155,6 +161,7 @@ impl LocalFileSystem {
             base_path: canonical,
             parallel_grep: false,
             grep_respect_ignore_files: true,
+            grep_cache: None,
             parallel_stat: false,
         })
     }
@@ -543,16 +550,14 @@ impl LocalFileSystem {
     /// hidden/binary files, and uses the streaming searcher. Callback scans read
     /// full files, cover hidden/ignored/binary/linked files, and skip internals.
     ///
-    /// When `parallel` is set (NAS-backed mounts), directory traversal uses
+    /// When `parallel_grep` is set (NAS-backed mounts), directory traversal uses
     /// `WalkBuilder::build_parallel()` with the shared grep concurrency
     /// window instead of the sequential iterator.
     fn grep_via_libs(
-        base_path: &Path,
+        &self,
         virtual_path: &str,
         pattern: &str,
         options: GrepOptions<'_>,
-        parallel: bool,
-        respect_ignore_files: bool,
     ) -> Result<GrepResult> {
         let options = if options.files_with_matches {
             GrepOptions {
@@ -563,6 +568,7 @@ impl LocalFileSystem {
         } else {
             options
         };
+        let base_path = &self.base_path;
         let local_root = Self::resolve_virtual_path(base_path, virtual_path);
         if !local_root.exists() {
             return Err(Error::NotFound(virtual_path.to_string()));
@@ -604,7 +610,7 @@ impl LocalFileSystem {
             {
                 return Ok(out);
             }
-            Self::grep_file_via_searcher(
+            self.grep_file_via_searcher(
                 &mut searcher,
                 &matcher,
                 &local_root,
@@ -670,7 +676,7 @@ impl LocalFileSystem {
         // ignores the storage directory (e.g. `data/`). Inheriting parent ignore rules would
         // cause grep to return empty results unexpectedly.
         let mut builder = WalkBuilder::new(&local_root);
-        let read_ignore_files = respect_ignore_files && !callback_mode;
+        let read_ignore_files = self.grep_respect_ignore_files && !callback_mode;
         builder
             // In ignore crate, hidden(true) means "ignore hidden" (enabled by default).
             // Callback scans retain the pre-callback encryption coverage of hidden,
@@ -692,10 +698,10 @@ impl LocalFileSystem {
         builder.require_git(false);
 
         // Only NAS uses the queued walker, which filters directories before opening them.
-        if parallel {
+        if self.parallel_grep {
             let reservation =
                 GrepThreadReservation::acquire(Self::grep_walk_threads(options.max_threads));
-            return Self::grep_dir_queued(
+            return self.grep_dir_queued(
                 &mut builder,
                 &matcher,
                 &local_root,
@@ -738,7 +744,7 @@ impl LocalFileSystem {
             } else {
                 limit
             };
-            Self::grep_file_via_searcher(
+            self.grep_file_via_searcher(
                 &mut searcher,
                 &matcher,
                 file_path,
@@ -777,6 +783,7 @@ impl LocalFileSystem {
     /// matcher clones, an atomic matched counter for lock-free early
     /// termination, and a mutex-guarded shared result.
     fn grep_dir_queued(
+        &self,
         builder: &mut WalkBuilder,
         matcher: &RegexMatcher,
         local_root: &Path,
@@ -840,7 +847,7 @@ impl LocalFileSystem {
                 }
 
                 let mut local = GrepResult::new();
-                if let Err(err) = Self::grep_file_via_searcher(
+                if let Err(err) = self.grep_file_via_searcher(
                     &mut searcher,
                     &matcher,
                     &file_path,
@@ -882,6 +889,7 @@ impl LocalFileSystem {
 
     /// Search one file, transforming its full content via callbacks before regex matching.
     fn grep_file_via_searcher(
+        &self,
         searcher: &mut Option<Searcher>,
         matcher: &RegexMatcher,
         file_path: &Path,
@@ -915,9 +923,10 @@ impl LocalFileSystem {
             result.matches.extend(matches);
             return Ok(());
         }
-        let Ok(file) = fs::File::open(file_path) else {
-            return Ok(());
-        };
+        let cached = self
+            .grep_cache
+            .as_ref()
+            .and_then(|cache| cache.get(file_path));
         let matches_start = result.matches.len();
         let count_start = result.count;
         let searcher = searcher.get_or_insert_with(|| {
@@ -930,15 +939,27 @@ impl LocalFileSystem {
         });
         let sink = LocalGrepSink::new(
             file_virtual,
-            // Fill the size only if this file produces matches.
-            0,
+            cached.as_ref().map_or(0, |bytes| bytes.len() as u64),
             options.before_context,
             options.after_context,
             limit,
             result,
         );
         // File-level errors are not fatal here.
-        let _ = searcher.search_file(matcher, &file, sink);
+        if let Some(bytes) = cached {
+            let _ = searcher.search_reader(matcher, &bytes[..], sink);
+            return Ok(());
+        }
+        let Ok(file) = fs::File::open(file_path) else {
+            return Ok(());
+        };
+        if let Some(cache) = &self.grep_cache {
+            cache.search_file(file_path, &file, |reader| {
+                searcher.search_reader(matcher, reader, sink)
+            });
+        } else {
+            let _ = searcher.search_file(matcher, &file, sink);
+        }
 
         if result.matches.len() == matches_start {
             return Ok(());
@@ -1598,7 +1619,7 @@ impl FileSystem for LocalFileSystem {
         }
         let pattern_owned = pattern.to_string();
         let path_owned = path.to_string();
-        let base_path = self.base_path.clone();
+        let mount = self.clone();
         let exclude_owned = options.exclude_path.map(str::to_string);
         let recursive = options.recursive;
         let case_insensitive = options.case_insensitive;
@@ -1611,8 +1632,6 @@ impl FileSystem for LocalFileSystem {
         let files_with_matches = options.files_with_matches;
 
         // Directory walking and file reads are blocking I/O.
-        let parallel_grep = self.parallel_grep;
-        let respect_ignore_files = self.grep_respect_ignore_files;
         Self::run_blocking_fs(move || {
             let options = GrepOptions {
                 recursive,
@@ -1626,14 +1645,7 @@ impl FileSystem for LocalFileSystem {
                 max_threads,
                 content_callbacks: &callbacks,
             };
-            LocalFileSystem::grep_via_libs(
-                base_path.as_path(),
-                &path_owned,
-                &pattern_owned,
-                options,
-                parallel_grep,
-                respect_ignore_files,
-            )
+            mount.grep_via_libs(&path_owned, &pattern_owned, options)
         })
         .await
     }
@@ -2557,7 +2569,7 @@ mod tests {
     fn test_localfs_scoped_grep_runs_on_calling_thread() {
         use crate::core::types::GrepContentCallback;
 
-        let (dir, _) = localfs();
+        let (dir, fs) = localfs();
         write_file(dir.path(), "visible.txt", "hit\n");
         let caller = std::thread::current().id();
         let callback: GrepContentCallback = Arc::new(move |_, bytes| {
@@ -2571,8 +2583,7 @@ mod tests {
             content_callbacks: &[callback],
             ..Default::default()
         };
-        let result =
-            LocalFileSystem::grep_via_libs(dir.path(), "/", "hit", options, false, true).unwrap();
+        let result = fs.grep_via_libs("/", "hit", options).unwrap();
         assert_eq!(result.count, 1);
     }
 
@@ -2990,6 +3001,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_grep_cache_reuses_content_across_patterns_and_scopes() {
+        for parallel in [false, true] {
+            for ttl in [0, 180] {
+                let dir = TempDir::new().unwrap();
+                let name = format!("cache-{parallel}-{ttl}.txt");
+                let original = "before\nneedle\nafter\n";
+                let params = HashMap::from([
+                    (
+                        "local_dir".into(),
+                        ConfigValue::String(dir.path().display().to_string()),
+                    ),
+                    ("parallel_grep".into(), ConfigValue::Bool(parallel)),
+                    ("grep_cache_ttl_seconds".into(), ConfigValue::Int(ttl)),
+                ]);
+                let fs = MountableFS::new();
+                fs.register_plugin(LocalFSPlugin::new()).await;
+                fs.mount(PluginConfig::single_backend("localfs", "/local", params))
+                    .await
+                    .unwrap();
+
+                write_file(dir.path(), &name, original);
+                let options = GrepOptions {
+                    recursive: true,
+                    ..Default::default()
+                };
+                let cold = fs.grep("/local", "absent", options).await.unwrap();
+                assert_eq!(cold.count, 0);
+                write_file(dir.path(), &name, "changed\n");
+                let options = GrepOptions {
+                    before_context: 1,
+                    after_context: 1,
+                    ..options
+                };
+                let warm = fs
+                    .grep(&format!("/local/{name}"), "needle", options)
+                    .await
+                    .unwrap();
+                assert_eq!(warm.count, usize::from(ttl > 0));
+                if ttl > 0 {
+                    let matched = &warm.matches[0];
+                    assert_eq!(matched.line, 2);
+                    assert_eq!(matched.size, original.len() as u64);
+                    assert_eq!(
+                        matched.before_context.as_ref().unwrap()[0].content,
+                        "before"
+                    );
+                    assert_eq!(matched.after_context.as_ref().unwrap()[0].content, "after");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_grep_cache_reads_again_after_ttl() {
+        let (dir, mut fs) = localfs();
+        let ttl = Duration::from_millis(20);
+        fs.grep_cache = Some(Arc::new(GrepCache::new(ttl)));
+        write_file(dir.path(), "cache-expiry.txt", "old\n");
+        let cold = fs.grep("/", "old", GrepOptions::default()).await.unwrap();
+        assert_eq!(cold.count, 1);
+        write_file(dir.path(), "cache-expiry.txt", "new\n");
+        tokio::time::sleep(ttl).await;
+        let fresh = fs.grep("/", "new", GrepOptions::default()).await.unwrap();
+        assert_eq!(fresh.count, 1);
+    }
+
+    #[tokio::test]
     async fn test_localfs_mount_grep_ignore_config_and_validation() {
         let dir = TempDir::new().unwrap();
         write_file(dir.path(), ".gitignore", "a.txt\n");
@@ -3247,6 +3325,12 @@ impl LocalFSPlugin {
                     "true",
                     "Read .ignore and Git ignore rules during ordinary grep. Disable for managed NAS data to avoid per-directory metadata probes",
                 ),
+                ConfigParameter::optional(
+                    "grep_cache_ttl_seconds",
+                    "int",
+                    "0",
+                    "Lifetime of file contents cached by ordinary grep, in seconds (0 disables caching)",
+                ),
             ],
         }
     }
@@ -3290,6 +3374,7 @@ CONFIGURATION:
     parallel_grep = true
     parallel_stat = true
     grep_respect_ignore_files = false
+    grep_cache_ttl_seconds = 180
 
   Multiple local mounts:
   [plugins.localfs_home]
@@ -3365,6 +3450,13 @@ VERSION: 1.0.0
                 }
             }
         }
+        if let Some(value) = config.params.get("grep_cache_ttl_seconds") {
+            if !value.as_int().is_some_and(|ttl| ttl >= 0) {
+                return Err(Error::config(
+                    "grep_cache_ttl_seconds must be a non-negative integer",
+                ));
+            }
+        }
 
         Ok(())
     }
@@ -3395,7 +3487,7 @@ VERSION: 1.0.0
             .and_then(ConfigValue::as_bool)
             .unwrap_or(false);
 
-        let fs = LocalFileSystem::new(local_dir)?
+        let mut fs = LocalFileSystem::new(local_dir)?
             .with_parallel_grep(parallel_grep)
             .with_grep_respect_ignore_files(
                 config
@@ -3405,6 +3497,14 @@ VERSION: 1.0.0
                     .unwrap_or(true),
             )
             .with_parallel_stat(parallel_stat);
+        let ttl = config
+            .params
+            .get("grep_cache_ttl_seconds")
+            .and_then(ConfigValue::as_int)
+            .unwrap_or(0);
+        if ttl > 0 {
+            fs.grep_cache = Some(Arc::new(GrepCache::new(Duration::from_secs(ttl as u64))));
+        }
         Ok(Box::new(fs))
     }
 

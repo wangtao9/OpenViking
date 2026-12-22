@@ -283,7 +283,7 @@ Single-host deployments use `local` file/vector storage with a unified `storage.
       <td>Local data root directory</td>
     </tr>
     <tr>
-      <td class="ov-group" rowspan="9"><code>storage.agfs</code></td>
+      <td class="ov-group" rowspan="10"><code>storage.agfs</code></td>
       <td class="ov-key"><code>backend</code></td>
       <td class="ov-def"><code>"local"</code></td>
       <td><code>"local"</code>, <code>"local_to_nas"</code> (parallel NAS grep), <code>"s3"</code>, <code>"memory"</code></td>
@@ -292,6 +292,11 @@ Single-host deployments use `local` file/vector storage with a unified `storage.
       <td class="ov-key"><code>grep_respect_ignore_files</code></td>
       <td class="ov-def"><code>true</code></td>
       <td>Read ignore rules during ordinary LocalFS grep. Both <code>local</code> and <code>local_to_nas</code> respect ignore rules by default and treat <code>null</code> as <code>true</code>. Set <code>false</code> to skip probes and include files excluded by <code>.ignore</code>, <code>.gitignore</code> or Git exclude rules. Hidden-file filtering, scope, depth and access checks still apply.</td>
+    </tr>
+    <tr>
+      <td class="ov-key"><code>grep_cache_ttl_seconds</code></td>
+      <td class="ov-def"><code>0</code></td>
+      <td>Set to e.g. <code>180</code> or <code>600</code> seconds to reuse file contents across native <code>local</code> and <code>local_to_nas</code> grep calls. Each mount caches up to 4096 fully read files of at most 64 KiB each. Hits skip opening the file and do not extend its lifetime. Content and filesystem read permission changes can take up to the TTL to take effect for cached files. Content callbacks bypass this cache.</td>
     </tr>
     <tr>
       <td class="ov-key"><code>content_cache</code></td>

@@ -133,6 +133,7 @@ def test_agfs_local_to_nas_enables_parallel_plugin_params(tmp_path):
     assert localfs_config["parallel_grep"] is True
     assert localfs_config["parallel_stat"] is True
     assert localfs_config["grep_respect_ignore_files"] is True
+    assert localfs_config["grep_cache_ttl_seconds"] == 0
 
 
 def test_agfs_local_backend_keeps_parallel_plugin_params_disabled_by_default(tmp_path):
@@ -146,6 +147,16 @@ def test_agfs_local_backend_keeps_parallel_plugin_params_disabled_by_default(tmp
     assert "parallel_grep" not in localfs_config
     assert "parallel_stat" not in localfs_config
     assert localfs_config["grep_respect_ignore_files"] is True
+    assert localfs_config["grep_cache_ttl_seconds"] == 0
+
+
+@pytest.mark.parametrize("backend", ["local", "local_to_nas"])
+def test_agfs_grep_cache_ttl_is_forwarded(backend, tmp_path):
+    config = AGFSConfig(backend=backend, grep_cache_ttl_seconds=180)
+    plugins = _generate_plugin_config(config, tmp_path)
+    assert plugins["localfs"]["config"]["grep_cache_ttl_seconds"] == 180
+    with pytest.raises(ValueError, match="grep_cache_ttl_seconds"):
+        AGFSConfig(backend=backend, grep_cache_ttl_seconds=-1)
 
 
 @pytest.mark.parametrize("backend", ["local", "local_to_nas"])

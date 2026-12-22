@@ -549,6 +549,7 @@ def _generate_plugin_config(
         respect_ignore_files = getattr(agfs_config, "grep_respect_ignore_files", None)
         primary_plugin_config = {
             "local_dir": str(vikingfs_path),
+            "grep_cache_ttl_seconds": getattr(agfs_config, "grep_cache_ttl_seconds", 0),
             "grep_respect_ignore_files": (
                 True if respect_ignore_files is None else respect_ignore_files
             ),

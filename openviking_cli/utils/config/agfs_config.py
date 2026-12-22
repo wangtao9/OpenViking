@@ -506,6 +506,13 @@ class AGFSConfig(BaseModel):
             "Hidden-file filtering is independent."
         ),
     )
+    grep_cache_ttl_seconds: int = Field(
+        default=0,
+        ge=0,
+        le=2**63 - 1,
+        description="Lifetime in seconds of file contents cached by native LocalFS grep. "
+        "Zero disables caching. Updates can take up to the TTL to appear in grep.",
+    )
 
     queue_db_path: Optional[str] = Field(
         default=None,
