@@ -3,11 +3,13 @@
 //! This plugin mounts a local directory into RAGFS virtual file system,
 //! providing direct access to local files and directories.
 
-mod grep_cache;
+mod nas_cache;
 
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
-use grep_cache::{GrepCache, GrepCacheStats, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_FILE_BYTES};
+use nas_cache::{
+    DirectoryCache, DirectoryJob, DirectoryQueue, NasCache, NasCacheConfig, NasCacheStats,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -121,7 +123,7 @@ pub struct LocalFileSystem {
     parallel_grep: bool,
     /// Read ignore files during ordinary grep directory traversal.
     grep_respect_ignore_files: bool,
-    grep_cache: Option<Arc<GrepCache>>,
+    nas_cache: NasCache,
     /// Read listing metadata in parallel for NAS-backed mounts.
     parallel_stat: bool,
 }
@@ -161,7 +163,7 @@ impl LocalFileSystem {
             base_path: canonical,
             parallel_grep: false,
             grep_respect_ignore_files: true,
-            grep_cache: None,
+            nas_cache: NasCache::default(),
             parallel_stat: false,
         })
     }
@@ -558,7 +560,7 @@ impl LocalFileSystem {
         virtual_path: &str,
         pattern: &str,
         options: GrepOptions<'_>,
-        cache_stats: &GrepCacheStats,
+        cache_stats: &NasCacheStats,
     ) -> Result<GrepResult> {
         let options = if options.files_with_matches {
             GrepOptions {
@@ -636,6 +638,20 @@ impl LocalFileSystem {
         };
         if max_depth == Some(0) || exclude_rel.as_deref() == Some(".") {
             return Ok(out);
+        }
+        if !callback_mode && !self.grep_respect_ignore_files && cfg!(unix) {
+            if let Some(cache) = &self.nas_cache.dir {
+                return self.grep_cached_directories(
+                    cache,
+                    &matcher,
+                    &local_root,
+                    virtual_path,
+                    options,
+                    max_depth,
+                    exclude_rel.as_deref(),
+                    cache_stats,
+                );
+            }
         }
         let needs_pruning = max_depth.is_some() || exclude_rel.is_some();
         let excluded = exclude_rel.as_deref().map(|path| local_root.join(path));
@@ -796,7 +812,7 @@ impl LocalFileSystem {
         limit: usize,
         threads: usize,
         walk_error: &(impl Fn(&ignore::Error) -> Option<Error> + Sync),
-        cache_stats: &GrepCacheStats,
+        cache_stats: &NasCacheStats,
     ) -> Result<GrepResult> {
         builder.threads(threads);
         let shared = Arc::new(Mutex::new(GrepResult::new()));
@@ -893,6 +909,116 @@ impl LocalFileSystem {
         Ok(std::mem::take(&mut *guard))
     }
 
+    /// Traverse by looking up each directory's immediate children independently.
+    fn grep_cached_directories(
+        &self,
+        cache: &DirectoryCache,
+        matcher: &RegexMatcher,
+        local_root: &Path,
+        virtual_root: &str,
+        options: GrepOptions<'_>,
+        max_depth: Option<usize>,
+        exclude: Option<&str>,
+        stats: &NasCacheStats,
+    ) -> Result<GrepResult> {
+        let queue = DirectoryQueue::new(local_root.to_owned());
+        let shared = Mutex::new(GrepResult::new());
+        let matched = AtomicUsize::new(0);
+        let limit = options.node_limit.unwrap_or(usize::MAX);
+        let excluded = exclude.map(|path| local_root.join(path));
+        let search = || -> Result<()> {
+            let matcher = matcher.clone();
+            let mut searcher = None;
+            while let Some(job) = queue.next() {
+                let outcome = (|| -> Result<()> {
+                    let Ok(children) = cache.children(&job.path, &stats.dir) else {
+                        return Ok(());
+                    };
+                    for child in children {
+                        if matched.load(Ordering::Acquire) >= limit {
+                            break;
+                        }
+                        if child.name.as_encoded_bytes().first() == Some(&b'.') {
+                            continue;
+                        }
+                        let depth = job.depth + 1;
+                        let path = job.path.join(&child.name);
+                        if max_depth.is_some_and(|max| depth > max)
+                            || excluded.as_ref().is_some_and(|root| path.starts_with(root))
+                        {
+                            continue;
+                        }
+                        if child.kind.is_dir() {
+                            if !max_depth.is_some_and(|max| depth >= max) {
+                                queue.push(DirectoryJob { path, depth });
+                            }
+                            continue;
+                        }
+                        if !child.kind.is_file() {
+                            continue;
+                        }
+                        let Some(file_virtual) =
+                            Self::local_to_query_relative_path(local_root, &path)
+                        else {
+                            continue;
+                        };
+                        let remaining = limit.saturating_sub(matched.load(Ordering::Acquire));
+                        if remaining == 0 {
+                            break;
+                        }
+                        let mut local = GrepResult::new();
+                        self.grep_file_via_searcher(
+                            &mut searcher,
+                            &matcher,
+                            &path,
+                            virtual_root,
+                            file_virtual,
+                            options,
+                            if options.files_with_matches {
+                                remaining.min(1)
+                            } else {
+                                remaining
+                            },
+                            &mut local,
+                            stats,
+                        )?;
+                        let mut result = shared.lock().unwrap();
+                        for entry in local.matches {
+                            if result.count >= limit {
+                                break;
+                            }
+                            result.matches.push(entry);
+                            result.count += 1;
+                        }
+                        matched.store(result.count, Ordering::Release);
+                    }
+                    Ok(())
+                })();
+                queue.done(outcome.is_err() || matched.load(Ordering::Acquire) >= limit);
+                outcome?;
+            }
+            Ok(())
+        };
+        if self.parallel_grep {
+            let reservation =
+                GrepThreadReservation::acquire(Self::grep_walk_threads(options.max_threads));
+            std::thread::scope(|scope| {
+                let handles = (0..reservation.threads())
+                    .map(|_| scope.spawn(&search))
+                    .collect::<Vec<_>>();
+                for handle in handles {
+                    handle
+                        .join()
+                        .map_err(|_| Error::Internal("NAS grep worker panicked".into()))??;
+                }
+                Ok::<(), Error>(())
+            })?;
+        } else {
+            search()?;
+        }
+        Ok(shared.into_inner().unwrap())
+    }
+
     /// Search one file, transforming its full content via callbacks before regex matching.
     fn grep_file_via_searcher(
         &self,
@@ -904,7 +1030,7 @@ impl LocalFileSystem {
         options: GrepOptions<'_>,
         limit: usize,
         result: &mut GrepResult,
-        cache_stats: &GrepCacheStats,
+        cache_stats: &NasCacheStats,
     ) -> Result<()> {
         if !options.content_callbacks.is_empty() {
             let name = file_path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
@@ -930,9 +1056,9 @@ impl LocalFileSystem {
             result.matches.extend(matches);
             return Ok(());
         }
-        let cached = self.grep_cache.as_ref().and_then(|cache| {
+        let cached = self.nas_cache.content.as_ref().and_then(|cache| {
             let bytes = cache.get(file_path);
-            cache_stats.record(bytes.is_some());
+            cache_stats.content.record(bytes.is_some());
             bytes
         });
         let matches_start = result.matches.len();
@@ -961,7 +1087,7 @@ impl LocalFileSystem {
         let Ok(file) = fs::File::open(file_path) else {
             return Ok(());
         };
-        if let Some(cache) = &self.grep_cache {
+        if let Some(cache) = &self.nas_cache.content {
             cache.search_file(file_path, &file, |reader| {
                 searcher.search_reader(matcher, reader, sink)
             });
@@ -1617,7 +1743,7 @@ impl FileSystem for LocalFileSystem {
         pattern: &str,
         options: GrepOptions<'_>,
     ) -> Result<GrepResult> {
-        let cache_stats = Arc::new(GrepCacheStats::default());
+        let cache_stats = Arc::new(NasCacheStats::default());
         let result = async {
             // Fast-path: requesting 0 matches should return immediately without touching disk or spawning processes.
             if options.node_limit == Some(0) {
@@ -1662,8 +1788,9 @@ impl FileSystem for LocalFileSystem {
         }
         .await;
         cache_stats.log(
-            self.grep_cache.as_deref(),
+            &self.nas_cache,
             !options.content_callbacks.is_empty(),
+            self.grep_respect_ignore_files || !cfg!(unix),
             result.is_err(),
         );
         result
@@ -2603,7 +2730,7 @@ mod tests {
             ..Default::default()
         };
         let result = fs
-            .grep_via_libs("/", "hit", options, &GrepCacheStats::default())
+            .grep_via_libs("/", "hit", options, &NasCacheStats::default())
             .unwrap();
         assert_eq!(result.count, 1);
     }
@@ -3022,7 +3149,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_grep_cache_reuses_content_across_patterns_and_scopes() {
+    async fn test_nas_content_cache_reuses_content_across_patterns_and_scopes() {
         for parallel in [false, true] {
             for ttl in [0, 180] {
                 let dir = TempDir::new().unwrap();
@@ -3034,7 +3161,10 @@ mod tests {
                         ConfigValue::String(dir.path().display().to_string()),
                     ),
                     ("parallel_grep".into(), ConfigValue::Bool(parallel)),
-                    ("grep_cache_ttl_seconds".into(), ConfigValue::Int(ttl)),
+                    (
+                        "nas_cache".into(),
+                        ConfigValue::Json(serde_json::json!({"content": {"ttl_seconds": ttl}})),
+                    ),
                 ]);
                 let fs = MountableFS::new();
                 fs.register_plugin(LocalFSPlugin::new()).await;
@@ -3075,24 +3205,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_grep_cache_configured_file_size_and_validation() {
+    async fn test_nas_cache_configured_file_size_and_validation() {
         let dir = TempDir::new().unwrap();
-        write_file(dir.path(), "cache-size.txt", "hit\n");
         let params = HashMap::from([
-            (
-                "local_dir".into(),
-                ConfigValue::String(dir.path().display().to_string()),
-            ),
-            ("grep_cache_ttl_seconds".into(), ConfigValue::Int(180)),
-            ("grep_cache_max_entries".into(), ConfigValue::Int(1)),
+            ("local_dir".into(), ConfigValue::String(dir.path().display().to_string())),
         ]);
-        for max_file_bytes in [3, 4] {
+        for max_entry_bytes in [3, 4] {
             write_file(dir.path(), "cache-size.txt", "hit\n");
             let mut params = params.clone();
-            params.insert(
-                "grep_cache_max_file_bytes".into(),
-                ConfigValue::Int(max_file_bytes),
-            );
+            params.insert("nas_cache".into(), ConfigValue::Json(serde_json::json!({
+                "content": {"ttl_seconds": 180, "max_entries": 1, "max_entry_bytes": max_entry_bytes}
+            })));
             let plugin = LocalFSPlugin::new();
             let config = PluginConfig::single_backend("localfs", "/local", params);
             plugin.validate(&config).await.unwrap();
@@ -3102,33 +3225,39 @@ mod tests {
                 .unwrap();
             write_file(dir.path(), "cache-size.txt", "new\n");
             let out = fs.grep("/", "hit", GrepOptions::default()).await.unwrap();
-            assert_eq!(out.count, usize::from(max_file_bytes == 4));
+            assert_eq!(out.count, usize::from(max_entry_bytes == 4));
         }
-        for name in ["grep_cache_max_entries", "grep_cache_max_file_bytes"] {
-            for value in [
-                ConfigValue::Int(0),
-                ConfigValue::Int(-1),
-                ConfigValue::Bool(true),
-                ConfigValue::String("4096".into()),
-            ] {
-                let mut params = params.clone();
-                params.insert(name.into(), value);
-                let config = PluginConfig::single_backend("localfs", "/local", params);
-                let plugin = LocalFSPlugin::new();
-                assert!(plugin.validate(&config).await.is_err());
-                assert!(plugin.initialize(config).await.is_err());
+        for section in ["content", "dir"] {
+            for name in ["ttl_seconds", "max_entries", "max_entry_bytes"] {
+                for value in [
+                    serde_json::json!(-1),
+                    serde_json::json!(true),
+                    serde_json::json!("4"),
+                ] {
+                    let mut params = params.clone();
+                    params.insert(
+                        "nas_cache".into(),
+                        ConfigValue::Json(serde_json::json!({
+                            section: {name: value}
+                        })),
+                    );
+                    let config = PluginConfig::single_backend("localfs", "/local", params);
+                    let plugin = LocalFSPlugin::new();
+                    assert!(plugin.validate(&config).await.is_err());
+                    assert!(plugin.initialize(config).await.is_err());
+                }
             }
         }
     }
 
     #[tokio::test]
-    async fn test_grep_cache_reads_again_after_ttl() {
+    async fn test_nas_content_cache_reads_again_after_ttl() {
         let (dir, mut fs) = localfs();
         let ttl = Duration::from_millis(20);
-        fs.grep_cache = Some(Arc::new(GrepCache::new(
+        fs.nas_cache.content = Some(Arc::new(nas_cache::content::FileContentCache::new(
             ttl,
-            DEFAULT_MAX_ENTRIES,
-            DEFAULT_MAX_FILE_BYTES,
+            20000,
+            8192,
         )));
         write_file(dir.path(), "cache-expiry.txt", "old\n");
         let cold = fs.grep("/", "old", GrepOptions::default()).await.unwrap();
@@ -3137,6 +3266,207 @@ mod tests {
         tokio::time::sleep(ttl).await;
         let fresh = fs.grep("/", "new", GrepOptions::default()).await.unwrap();
         assert_eq!(fresh.count, 1);
+    }
+
+    fn with_dir_cache(fs: LocalFileSystem) -> LocalFileSystem {
+        let mut fs = fs;
+        fs.nas_cache = NasCache::new(
+            serde_json::from_value(serde_json::json!({
+                "dir": {"ttl_seconds": 600}
+            }))
+            .unwrap(),
+        );
+        fs
+    }
+
+    #[tokio::test]
+    async fn test_nas_dir_cold_and_warm_results_preserve_filters() {
+        let (dir, _) = localfs();
+        write_file(dir.path(), "root.txt", "before\nhit\nafter\n");
+        write_file(dir.path(), "sub/visible.txt", "hit\nhit\n");
+        write_file(dir.path(), "excluded/deep.txt", "hit\n");
+        write_file(dir.path(), ".hidden.txt", "hit\n");
+        write_file(dir.path(), ".gitignore", "ignored.txt\n");
+        write_file(dir.path(), "ignored.txt", "hit\n");
+        for parallel in [false, true] {
+            for respect in [false, true] {
+                let plain = LocalFileSystem::new(dir.path().to_str().unwrap())
+                    .unwrap()
+                    .with_parallel_grep(parallel)
+                    .with_grep_respect_ignore_files(respect);
+                let cached = with_dir_cache(plain.clone());
+                for (root, depth, exclude) in [
+                    ("/", None, None),
+                    ("/", Some(1), None),
+                    ("/", None, Some("/excluded")),
+                    ("/sub", None, None),
+                ] {
+                    let options = GrepOptions {
+                        recursive: true,
+                        level_limit: depth,
+                        exclude_path: exclude,
+                        before_context: 1,
+                        after_context: 1,
+                        ..Default::default()
+                    };
+                    cached.grep(root, "absent", options).await.unwrap();
+                    let cold = plain.grep(root, "hit", options).await.unwrap();
+                    let warm = cached.grep(root, "hit", options).await.unwrap();
+                    let normalized = |out: GrepResult| {
+                        let mut values = out
+                            .matches
+                            .iter()
+                            .map(|m| serde_json::to_string(m).unwrap())
+                            .collect::<Vec<_>>();
+                        values.sort();
+                        values
+                    };
+                    assert_eq!(normalized(cold), normalized(warm));
+                    let limited = cached
+                        .grep(
+                            root,
+                            "hit",
+                            GrepOptions {
+                                node_limit: Some(1),
+                                ..options
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(limited.count, 1);
+                    let files = cached
+                        .grep(
+                            root,
+                            "hit",
+                            GrepOptions {
+                                files_with_matches: true,
+                                ..options
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    let mut names = files.matches.iter().map(|m| &m.file).collect::<Vec<_>>();
+                    names.sort();
+                    names.dedup();
+                    assert_eq!(names.len(), files.count);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_nas_dir_does_not_cache_early_stops_or_callbacks() {
+        let (dir, fs) = localfs();
+        for i in 0..32 {
+            write_file(dir.path(), &format!("sub/f{i:02}.txt"), "hit\n");
+        }
+        for parallel in [false, true] {
+            let fs = with_dir_cache(
+                fs.clone()
+                    .with_parallel_grep(parallel)
+                    .with_grep_respect_ignore_files(false),
+            );
+            let opts = GrepOptions {
+                recursive: true,
+                node_limit: Some(1),
+                ..Default::default()
+            };
+            fs.grep("/", "hit", opts).await.unwrap();
+            assert!(fs.nas_cache.dir.as_ref().unwrap().usage().0 <= 2);
+            let full = fs
+                .grep(
+                    "/",
+                    "hit",
+                    GrepOptions {
+                        node_limit: None,
+                        ..opts
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(full.count, 32);
+            assert_eq!(fs.nas_cache.dir.as_ref().unwrap().usage().0, 2);
+            let callbacks = [Arc::new(|_: &str, bytes: Vec<u8>| Ok(bytes))
+                as crate::core::types::GrepContentCallback];
+            fs.grep(
+                "/sub",
+                "hit",
+                GrepOptions {
+                    node_limit: None,
+                    content_callbacks: &callbacks,
+                    ..opts
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(fs.nas_cache.dir.as_ref().unwrap().usage().0, 2);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_nas_dir_warm_grep_skips_directory_reads() {
+        use std::time::{Duration, UNIX_EPOCH};
+        for parallel in [false, true] {
+            let (dir, fs) = localfs();
+            write_file(dir.path(), "sub/file.txt", "hit\n");
+            let fs = with_dir_cache(
+                fs.with_parallel_grep(parallel)
+                    .with_grep_respect_ignore_files(false),
+            );
+            let opts = GrepOptions {
+                recursive: true,
+                ..Default::default()
+            };
+            fs.grep("/", "absent", opts).await.unwrap();
+            let old = UNIX_EPOCH + Duration::from_secs(1);
+            for path in [dir.path().to_path_buf(), dir.path().join("sub")] {
+                fs::File::open(&path)
+                    .unwrap()
+                    .set_times(fs::FileTimes::new().set_accessed(old))
+                    .unwrap();
+            }
+            let out = fs.grep("/", "hit", opts).await.unwrap();
+            assert_eq!(out.count, 1);
+            // A nested query reuses the same child-directory row populated by its parent.
+            let nested = fs.grep("/sub", "hit", opts).await.unwrap();
+            assert_eq!(nested.count, 1);
+            assert_eq!(nested.matches[0].file, "file.txt");
+            for path in [dir.path().to_path_buf(), dir.path().join("sub")] {
+                assert_eq!(fs::metadata(path).unwrap().accessed().unwrap(), old);
+            }
+            // Establish that directory reads update atime on this test filesystem.
+            fs::read_dir(dir.path().join("sub")).unwrap().count();
+            assert!(
+                fs::metadata(dir.path().join("sub"))
+                    .unwrap()
+                    .accessed()
+                    .unwrap()
+                    > old
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_nas_dir_new_files_appear_after_ttl() {
+        let (dir, fs) = localfs();
+        let mut fs = fs.with_grep_respect_ignore_files(false);
+        fs.nas_cache = NasCache::new(
+            serde_json::from_value(serde_json::json!({
+                "dir": {"ttl_seconds": 1}
+            }))
+            .unwrap(),
+        );
+        write_file(dir.path(), "first.txt", "hit\n");
+        let options = GrepOptions {
+            recursive: true,
+            ..Default::default()
+        };
+        assert_eq!(fs.grep("/", "hit", options).await.unwrap().count, 1);
+        write_file(dir.path(), "second.txt", "hit\n");
+        assert_eq!(fs.grep("/", "hit", options).await.unwrap().count, 1);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(fs.grep("/", "hit", options).await.unwrap().count, 2);
     }
 
     #[tokio::test]
@@ -3398,37 +3728,14 @@ impl LocalFSPlugin {
                     "Read .ignore and Git ignore rules during ordinary grep. Disable for managed NAS data to avoid per-directory metadata probes",
                 ),
                 ConfigParameter::optional(
-                    "grep_cache_ttl_seconds",
-                    "int",
-                    "0",
-                    "Lifetime of file contents cached by ordinary grep, in seconds (0 disables caching)",
-                ),
-                ConfigParameter::optional(
-                    "grep_cache_max_entries",
-                    "int",
-                    "20000",
-                    "Maximum number of cached grep files per LocalFS mount (positive integer)",
-                ),
-                ConfigParameter::optional(
-                    "grep_cache_max_file_bytes",
-                    "int",
-                    "8192",
-                    "Maximum file size in bytes eligible for grep caching (positive integer)",
+                    "nas_cache", "json", "{}",
+                    "Per-mount NAS content and complete file-list caches with independent TTL and limits",
                 ),
             ],
         }
     }
 
-    fn grep_cache_limit(config: &PluginConfig, name: &str, default: usize) -> Result<usize> {
-        match config.params.get(name) {
-            None => Ok(default),
-            Some(value) => value
-                .as_int()
-                .and_then(|n| usize::try_from(n).ok())
-                .filter(|n| *n > 0)
-                .ok_or_else(|| Error::config(format!("{name} must be a positive integer"))),
-        }
-    }
+
 }
 
 #[async_trait]
@@ -3469,9 +3776,15 @@ CONFIGURATION:
     parallel_grep = true
     parallel_stat = true
     grep_respect_ignore_files = false
-    grep_cache_ttl_seconds = 180
-    grep_cache_max_entries = 20000
-    grep_cache_max_file_bytes = 8192
+    [plugins.localfs.config.nas_cache.content]
+    ttl_seconds = 180
+    max_entries = 20000
+    max_entry_bytes = 16384
+
+    [plugins.localfs.config.nas_cache.dir]
+    ttl_seconds = 180
+    max_entries = 10000
+    max_children = 5000
 
   Multiple local mounts:
   [plugins.localfs_home]
@@ -3547,15 +3860,7 @@ VERSION: 1.0.0
                 }
             }
         }
-        if let Some(value) = config.params.get("grep_cache_ttl_seconds") {
-            if !value.as_int().is_some_and(|ttl| ttl >= 0) {
-                return Err(Error::config(
-                    "grep_cache_ttl_seconds must be a non-negative integer",
-                ));
-            }
-        }
-        Self::grep_cache_limit(config, "grep_cache_max_entries", DEFAULT_MAX_ENTRIES)?;
-        Self::grep_cache_limit(config, "grep_cache_max_file_bytes", DEFAULT_MAX_FILE_BYTES)?;
+        NasCacheConfig::parse(config)?;
 
         Ok(())
     }
@@ -3596,22 +3901,7 @@ VERSION: 1.0.0
                     .unwrap_or(true),
             )
             .with_parallel_stat(parallel_stat);
-        let ttl = config
-            .params
-            .get("grep_cache_ttl_seconds")
-            .and_then(ConfigValue::as_int)
-            .unwrap_or(0);
-        let max_entries =
-            Self::grep_cache_limit(&config, "grep_cache_max_entries", DEFAULT_MAX_ENTRIES)?;
-        let max_file_bytes =
-            Self::grep_cache_limit(&config, "grep_cache_max_file_bytes", DEFAULT_MAX_FILE_BYTES)?;
-        if ttl > 0 {
-            fs.grep_cache = Some(Arc::new(GrepCache::new(
-                Duration::from_secs(ttl as u64),
-                max_entries,
-                max_file_bytes,
-            )));
-        }
+        fs.nas_cache = NasCache::new(NasCacheConfig::parse(&config)?);
         Ok(Box::new(fs))
     }
 

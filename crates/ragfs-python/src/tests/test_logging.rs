@@ -41,7 +41,8 @@ fn grep_logs_per_invocation_cache_counts_through_common_formatter() {
                     ConfigValue::String(data.display().to_string()),
                 ),
                 ("parallel_grep".into(), ConfigValue::Bool(true)),
-                ("grep_cache_ttl_seconds".into(), ConfigValue::Int(180)),
+                ("grep_respect_ignore_files".into(), ConfigValue::Bool(false)),
+                ("nas_cache".into(), ConfigValue::Json(serde_json::json!({"content": {"ttl_seconds": 180}, "dir": {"ttl_seconds": 180}}))),
             ]);
             let fs = LocalFSPlugin::new()
                 .initialize(PluginConfig::single_backend(
@@ -94,7 +95,7 @@ fn grep_logs_per_invocation_cache_counts_through_common_formatter() {
                 .unwrap();
             other.grep("/", "absent", options).await.unwrap();
             let mut params = params;
-            params.insert("grep_cache_ttl_seconds".into(), ConfigValue::Int(0));
+            params.insert("nas_cache".into(), ConfigValue::Json(serde_json::json!({})));
             let disabled = LocalFSPlugin::new()
                 .initialize(PluginConfig::single_backend("localfs", "/local", params))
                 .await
@@ -104,9 +105,34 @@ fn grep_logs_per_invocation_cache_counts_through_common_formatter() {
     });
     let content = std::fs::read_to_string(&log_path).unwrap();
     std::fs::remove_dir_all(root).unwrap();
+    let dir_logs = content
+        .lines()
+        .filter(|line| line.contains("nas cache summary") && line.contains("cache_type=\"dir\""))
+        .collect::<Vec<_>>();
+    assert_eq!(dir_logs.len(), 8);
+    assert!(dir_logs[0].contains("cache_hits=0"));
+    assert!(dir_logs[0].contains("cache_misses=1"));
+    for log in &dir_logs[1..3] {
+        assert!(log.contains("cache_hits=1"));
+        assert!(log.contains("cache_misses=0"));
+    }
+    for log in &dir_logs[..7] {
+        assert!(log.contains("cache_entries=1"));
+        let bytes = log
+            .split_whitespace()
+            .find_map(|field| {
+                field
+                    .strip_prefix("cache_bytes=")
+                    .and_then(|v| v.parse::<usize>().ok())
+            })
+            .unwrap();
+        assert!(bytes >= 25);
+    }
     let logs = content
         .lines()
-        .filter(|line| line.contains("grep cache summary"))
+        .filter(|line| {
+            line.contains("nas cache summary") && line.contains("cache_type=\"content\"")
+        })
         .collect::<Vec<_>>();
     assert_eq!(logs.len(), 8);
     assert!(logs[0].contains("cache_hits=0"));
@@ -161,6 +187,20 @@ fn grep_logs_per_invocation_cache_counts_through_common_formatter() {
     assert!(logs[7].contains("cache_id=\"-\""));
     assert!(logs[7].contains("cache_entries=0"));
     assert!(logs[7].contains("cache_bytes=0"));
+    assert_ne!(cache_id(dir_logs[0]), first_id);
+    for log in &dir_logs[..6] {
+        assert_eq!(cache_id(log), cache_id(dir_logs[0]));
+    }
+    assert_ne!(cache_id(dir_logs[6]), cache_id(dir_logs[0]));
+    for (body, list) in logs.iter().zip(&dir_logs) {
+        let id = |line: &str| {
+            line.split_whitespace()
+                .find(|field| field.starts_with("grep_id="))
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(id(body), id(list));
+    }
 }
 
 #[test]

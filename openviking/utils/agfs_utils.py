@@ -14,6 +14,7 @@ from typing import Any, Callable, Dict
 from urllib.parse import urlsplit
 
 from openviking.observability.log_safety import DEFAULT_LOG_FORMAT, safe_path_for_log
+from openviking_cli.utils.config.agfs_config import NasCacheConfig
 from openviking_cli.utils.config.config_loader import resolve_config_path
 from openviking_cli.utils.config.config_utils import (
     DEFAULT_SERVICE_NAME,
@@ -549,10 +550,8 @@ def _generate_plugin_config(
         respect_ignore_files = getattr(agfs_config, "grep_respect_ignore_files", None)
         primary_plugin_config = {
             "local_dir": str(vikingfs_path),
-            "grep_cache_ttl_seconds": getattr(agfs_config, "grep_cache_ttl_seconds", 0),
-            "grep_cache_max_entries": getattr(agfs_config, "grep_cache_max_entries", 20000),
-            "grep_cache_max_file_bytes": getattr(
-                agfs_config, "grep_cache_max_file_bytes", 8192
+            "nas_cache": getattr(agfs_config, "nas_cache", NasCacheConfig()).model_dump(
+                mode="json"
             ),
             "grep_respect_ignore_files": (
                 True if respect_ignore_files is None else respect_ignore_files

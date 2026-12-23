@@ -444,6 +444,32 @@ class AGFSContentCacheConfig(BaseModel):
     )
 
 
+class NasContentCacheConfig(BaseModel):
+    """Raw file contents cached by the native NAS filesystem."""
+
+    model_config = {"extra": "forbid"}
+    ttl_seconds: int = Field(default=0, ge=0, le=2**63 - 1, strict=True)
+    max_entries: int = Field(default=20000, gt=0, le=2**63 - 1, strict=True)
+    max_entry_bytes: int = Field(default=16384, gt=0, le=2**63 - 1, strict=True)
+
+
+class NasDirectoryCacheConfig(BaseModel):
+    """Immediate child names and types cached per directory path."""
+
+    model_config = {"extra": "forbid"}
+    ttl_seconds: int = Field(default=0, ge=0, le=2**63 - 1, strict=True)
+    max_entries: int = Field(default=10000, gt=0, le=2**63 - 1, strict=True)
+    max_children: int = Field(default=5000, gt=0, le=2**63 - 1, strict=True)
+
+
+class NasCacheConfig(BaseModel):
+    """Independent per-mount file-content and direct-child directory caches."""
+
+    model_config = {"extra": "forbid"}
+    content: NasContentCacheConfig = Field(default_factory=NasContentCacheConfig)
+    dir: NasDirectoryCacheConfig = Field(default_factory=NasDirectoryCacheConfig)
+
+
 class AGFSConfig(BaseModel):
     """Configuration for RAGFS (Rust-based AGFS)."""
 
@@ -506,26 +532,10 @@ class AGFSConfig(BaseModel):
             "Hidden-file filtering is independent."
         ),
     )
-    grep_cache_ttl_seconds: int = Field(
-        default=0,
-        ge=0,
-        le=2**63 - 1,
-        description="Lifetime in seconds of file contents cached by native LocalFS grep. "
-        "Zero disables caching. Updates can take up to the TTL to appear in grep.",
-    )
-    grep_cache_max_entries: int = Field(
-        default=20000,
-        gt=0,
-        le=2**63 - 1,
-        strict=True,
-        description="Maximum number of cached grep files per LocalFS mount.",
-    )
-    grep_cache_max_file_bytes: int = Field(
-        default=8192,
-        gt=0,
-        le=2**63 - 1,
-        strict=True,
-        description="Maximum file size in bytes eligible for native grep caching.",
+    nas_cache: NasCacheConfig = Field(
+        default_factory=NasCacheConfig,
+        description="Per-mount native NAS content and direct-child directory caches. "
+        "Each TTL defaults to zero (disabled); file changes can remain stale until expiry.",
     )
 
     queue_db_path: Optional[str] = Field(

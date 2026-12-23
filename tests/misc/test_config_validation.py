@@ -133,9 +133,9 @@ def test_agfs_local_to_nas_enables_parallel_plugin_params(tmp_path):
     assert localfs_config["parallel_grep"] is True
     assert localfs_config["parallel_stat"] is True
     assert localfs_config["grep_respect_ignore_files"] is True
-    assert localfs_config["grep_cache_ttl_seconds"] == 0
-    assert localfs_config["grep_cache_max_entries"] == 20000
-    assert localfs_config["grep_cache_max_file_bytes"] == 8192
+    assert localfs_config["nas_cache"]["content"]["ttl_seconds"] == 0
+    assert localfs_config["nas_cache"]["content"]["max_entries"] == 20000
+    assert localfs_config["nas_cache"]["content"]["max_entry_bytes"] == 16384
 
 
 def test_agfs_local_backend_keeps_parallel_plugin_params_disabled_by_default(tmp_path):
@@ -149,38 +149,62 @@ def test_agfs_local_backend_keeps_parallel_plugin_params_disabled_by_default(tmp
     assert "parallel_grep" not in localfs_config
     assert "parallel_stat" not in localfs_config
     assert localfs_config["grep_respect_ignore_files"] is True
-    assert localfs_config["grep_cache_ttl_seconds"] == 0
-    assert localfs_config["grep_cache_max_entries"] == 20000
-    assert localfs_config["grep_cache_max_file_bytes"] == 8192
+    assert localfs_config["nas_cache"]["content"]["ttl_seconds"] == 0
+    assert localfs_config["nas_cache"]["content"]["max_entries"] == 20000
+    assert localfs_config["nas_cache"]["content"]["max_entry_bytes"] == 16384
 
 
 @pytest.mark.parametrize("backend", ["local", "local_to_nas"])
-def test_agfs_grep_cache_capacity_is_forwarded(backend, tmp_path):
+def test_agfs_nas_cache_config_is_forwarded(backend, tmp_path):
     config = AGFSConfig(
         backend=backend,
-        grep_cache_ttl_seconds=180,
-        grep_cache_max_entries=1024,
-        grep_cache_max_file_bytes=32768,
+        nas_cache={
+            "content": {"ttl_seconds": 180, "max_entries": 1024, "max_entry_bytes": 32768},
+            "dir": {
+                "ttl_seconds": 600,
+                "max_entries": 2,
+                "max_children": 10000,
+            },
+        },
     )
     plugins = _generate_plugin_config(config, tmp_path)
-    assert plugins["localfs"]["config"]["grep_cache_max_entries"] == 1024
-    assert plugins["localfs"]["config"]["grep_cache_max_file_bytes"] == 32768
+    assert plugins["localfs"]["config"]["nas_cache"] == config.nas_cache.model_dump(mode="json")
+    assert "grep_cache_ttl_seconds" not in plugins["localfs"]["config"]
 
 
-@pytest.mark.parametrize("field", ["grep_cache_max_entries", "grep_cache_max_file_bytes"])
+@pytest.mark.parametrize(
+    "section,field",
+    [
+        ("content", "max_entries"),
+        ("content", "max_entry_bytes"),
+        ("dir", "max_entries"),
+        ("dir", "max_children"),
+    ],
+)
 @pytest.mark.parametrize("value", [0, -1, True, 1.5, "4096", 2**63])
-def test_agfs_grep_cache_capacity_rejects_invalid_values(field, value):
+def test_agfs_nas_cache_capacity_rejects_invalid_values(section, field, value):
     with pytest.raises(ValueError, match=field):
-        AGFSConfig(**{field: value})
+        AGFSConfig(nas_cache={section: {field: value}})
 
 
-@pytest.mark.parametrize("backend", ["local", "local_to_nas"])
-def test_agfs_grep_cache_ttl_is_forwarded(backend, tmp_path):
-    config = AGFSConfig(backend=backend, grep_cache_ttl_seconds=180)
-    plugins = _generate_plugin_config(config, tmp_path)
-    assert plugins["localfs"]["config"]["grep_cache_ttl_seconds"] == 180
-    with pytest.raises(ValueError, match="grep_cache_ttl_seconds"):
-        AGFSConfig(backend=backend, grep_cache_ttl_seconds=-1)
+@pytest.mark.parametrize("section", ["content", "dir"])
+@pytest.mark.parametrize("value", [-1, True, 1.5, "180", 2**63])
+def test_agfs_nas_cache_ttl_rejects_invalid_values(section, value):
+    with pytest.raises(ValueError, match="ttl_seconds"):
+        AGFSConfig(nas_cache={section: {"ttl_seconds": value}})
+
+
+def test_agfs_nas_cache_defaults_and_unknown_fields():
+    config = AGFSConfig().nas_cache
+    assert config.dir.ttl_seconds == 0
+    assert config.dir.max_entries == 10000
+    assert config.dir.max_children == 5000
+    assert set(config.dir.model_dump()) == {"ttl_seconds", "max_entries", "max_children"}
+    with pytest.raises(ValueError):
+        AGFSConfig(nas_cache={"unknown": 1})
+    for field in ["max_entry_bytes", "max_bytes"]:
+        with pytest.raises(ValueError, match=field):
+            AGFSConfig(nas_cache={"dir": {field: 1024}})
 
 
 @pytest.mark.parametrize("backend", ["local", "local_to_nas"])

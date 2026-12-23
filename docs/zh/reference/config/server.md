@@ -283,7 +283,7 @@ openviking-server --config /path/to/ov.conf
       <td>本地数据根目录</td>
     </tr>
     <tr>
-      <td class="ov-group" rowspan="12"><code>storage.agfs</code></td>
+      <td class="ov-group" rowspan="10"><code>storage.agfs</code></td>
       <td class="ov-key"><code>backend</code></td>
       <td class="ov-def"><code>"local"</code></td>
       <td><code>"local"</code>、<code>"local_to_nas"</code>（NAS 并行 grep）、<code>"s3"</code>、<code>"memory"</code></td>
@@ -294,19 +294,9 @@ openviking-server --config /path/to/ov.conf
       <td>普通 LocalFS grep 是否读取忽略规则。<code>local</code> 和 <code>local_to_nas</code> 默认都遵守忽略规则，<code>null</code> 按 <code>true</code> 处理。显式设为 <code>false</code> 时跳过探测，被 <code>.ignore</code>、<code>.gitignore</code> 或 Git exclude 规则排除的文件会进入搜索范围。隐藏文件过滤、搜索范围、深度限制和权限检查继续生效。</td>
     </tr>
     <tr>
-      <td class="ov-key"><code>grep_cache_ttl_seconds</code></td>
-      <td class="ov-def"><code>0</code></td>
-      <td>设为 <code>180</code> 或 <code>600</code> 等正整数，可让 <code>local</code> 和 <code>local_to_nas</code> 的原生 grep 在多次搜索间复用已完整读取的文件内容。命中时跳过文件打开，有效期从首次读取起算，命中不续期。期间修改文件内容或收紧文件系统读权限，grep 仍可能使用旧内容，最长为一个 TTL。使用内容回调的 grep 绕过此缓存。每次原生调用输出 <code>grep cache summary</code> INFO 日志；详见<a href="../grep-cache-logging.md">缓存命中率日志</a>。</td>
-    </tr>
-    <tr>
-      <td class="ov-key"><code>grep_cache_max_entries</code></td>
-      <td class="ov-def"><code>20000</code></td>
-      <td>正整数：每个 LocalFS 挂载最多缓存多少个文件。容量满后按 LRU 淘汰；不同挂载、不同进程的缓存相互独立。</td>
-    </tr>
-    <tr>
-      <td class="ov-key"><code>grep_cache_max_file_bytes</code></td>
-      <td class="ov-def"><code>8192</code></td>
-      <td>正整数：允许缓存的单文件大小上限，单位为字节。更大的文件仍走流式 grep。每个挂载缓存正文的容量上限为 <code>grep_cache_max_entries × grep_cache_max_file_bytes</code>，不含路径、缓存管理结构和在途读取的内存开销。</td>
+      <td class="ov-key"><code>nas_cache</code></td>
+      <td class="ov-def"><code>content.ttl_seconds: 0</code><br><code>dir.ttl_seconds: 0</code></td>
+      <td>按 LocalFS 挂载隔离的 NAS 缓存。<code>content</code> 缓存完整文件正文，<code>dir</code> 按目录路径缓存直接子项名称和类型；两者通过各自 <code>ttl_seconds</code> 开启（默认 0 为关闭），命中不续期。目录行命中时跳过该目录的读取；文件增删最长可延迟一个目录 TTL 才生效。不完整或超限行不入缓存；开启 ignore 规则或使用内容回调时目录缓存绕过。详见<a href="../nas-cache-logging.md">配置、容量与日志</a>。</td>
     </tr>
     <tr>
       <td class="ov-key"><code>content_cache</code></td>

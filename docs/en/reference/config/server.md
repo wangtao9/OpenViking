@@ -283,7 +283,7 @@ Single-host deployments use `local` file/vector storage with a unified `storage.
       <td>Local data root directory</td>
     </tr>
     <tr>
-      <td class="ov-group" rowspan="12"><code>storage.agfs</code></td>
+      <td class="ov-group" rowspan="10"><code>storage.agfs</code></td>
       <td class="ov-key"><code>backend</code></td>
       <td class="ov-def"><code>"local"</code></td>
       <td><code>"local"</code>, <code>"local_to_nas"</code> (parallel NAS grep), <code>"s3"</code>, <code>"memory"</code></td>
@@ -294,19 +294,9 @@ Single-host deployments use `local` file/vector storage with a unified `storage.
       <td>Read ignore rules during ordinary LocalFS grep. Both <code>local</code> and <code>local_to_nas</code> respect ignore rules by default and treat <code>null</code> as <code>true</code>. Set <code>false</code> to skip probes and include files excluded by <code>.ignore</code>, <code>.gitignore</code> or Git exclude rules. Hidden-file filtering, scope, depth and access checks still apply.</td>
     </tr>
     <tr>
-      <td class="ov-key"><code>grep_cache_ttl_seconds</code></td>
-      <td class="ov-def"><code>0</code></td>
-      <td>Set to e.g. <code>180</code> or <code>600</code> seconds to reuse fully read file contents across native <code>local</code> and <code>local_to_nas</code> grep calls. Hits skip opening the file and do not extend its lifetime. Content and filesystem read permission changes can take up to the TTL to take effect for cached files. Content callbacks bypass this cache. Each native invocation emits an INFO <code>grep cache summary</code>; see <a href="../grep-cache-logging.md">cache hit-rate logs</a>.</td>
-    </tr>
-    <tr>
-      <td class="ov-key"><code>grep_cache_max_entries</code></td>
-      <td class="ov-def"><code>20000</code></td>
-      <td>Positive integer: maximum cached files per LocalFS mount. LRU eviction applies when full. Caches are independent across mounts and processes.</td>
-    </tr>
-    <tr>
-      <td class="ov-key"><code>grep_cache_max_file_bytes</code></td>
-      <td class="ov-def"><code>8192</code></td>
-      <td>Positive integer: maximum file size in bytes eligible for caching. Larger files still use streaming grep. The cached content limit per mount is <code>grep_cache_max_entries × grep_cache_max_file_bytes</code>, excluding keys, cache bookkeeping and in-flight reads.</td>
+      <td class="ov-key"><code>nas_cache</code></td>
+      <td class="ov-def"><code>content.ttl_seconds: 0</code><br><code>dir.ttl_seconds: 0</code></td>
+      <td>Per-LocalFS-mount NAS caches: <code>content</code> stores complete file bytes; <code>dir</code> stores immediate child names and types per directory path. Enable each with its own positive <code>ttl_seconds</code> (default 0 disables it); hits do not extend TTL. Directory hits skip listing IO. File additions/removals may take one directory TTL to appear. Incomplete or oversized rows are not cached; ignore-enabled or callback scans bypass directory caching. See <a href="../nas-cache-logging.md">configuration, limits and logs</a>.</td>
     </tr>
     <tr>
       <td class="ov-key"><code>content_cache</code></td>
