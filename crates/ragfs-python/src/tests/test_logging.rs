@@ -84,6 +84,15 @@ fn grep_logs_per_invocation_cache_counts_through_common_formatter() {
             )
             .await
             .unwrap();
+            let other = LocalFSPlugin::new()
+                .initialize(PluginConfig::single_backend(
+                    "localfs",
+                    "/other",
+                    params.clone(),
+                ))
+                .await
+                .unwrap();
+            other.grep("/", "absent", options).await.unwrap();
             let mut params = params;
             params.insert("grep_cache_ttl_seconds".into(), ConfigValue::Int(0));
             let disabled = LocalFSPlugin::new()
@@ -99,19 +108,25 @@ fn grep_logs_per_invocation_cache_counts_through_common_formatter() {
         .lines()
         .filter(|line| line.contains("grep cache summary"))
         .collect::<Vec<_>>();
-    assert_eq!(logs.len(), 7);
-    assert!(logs[0].contains("cache_hits=0 cache_misses=5"));
+    assert_eq!(logs.len(), 8);
+    assert!(logs[0].contains("cache_hits=0"));
+    assert!(logs[0].contains("cache_misses=5"));
     assert!(logs[0].contains("cache_hit_rate=0.0"));
     for log in &logs[1..3] {
-        assert!(log.contains("cache_hit_rate=0.8 cache_hits=4 cache_misses=1"));
+        assert!(log.contains("cache_hit_rate=0.8"));
+        assert!(log.contains("cache_hits=4"));
+        assert!(log.contains("cache_misses=1"));
     }
     assert!(logs[3].contains("cache_status=\"no_lookups\""));
     assert!(logs[4].contains("failed=true"));
     assert!(logs[5].contains("cache_status=\"bypassed\""));
-    assert!(logs[6].contains("cache_enabled=false"));
-    assert!(logs[6].contains("cache_status=\"disabled\""));
-    for log in &logs[3..] {
-        assert!(log.contains("cache_hits=0 cache_misses=0"));
+    assert!(logs[6].contains("cache_hits=0"));
+    assert!(logs[6].contains("cache_misses=5"));
+    assert!(logs[7].contains("cache_enabled=false"));
+    assert!(logs[7].contains("cache_status=\"disabled\""));
+    for log in logs[3..6].iter().chain(&logs[7..]) {
+        assert!(log.contains("cache_hits=0"));
+        assert!(log.contains("cache_misses=0"));
         assert!(!log.contains("cache_hit_rate="));
     }
     let ids = logs
@@ -122,7 +137,30 @@ fn grep_logs_per_invocation_cache_counts_through_common_formatter() {
                 .unwrap()
         })
         .collect::<std::collections::HashSet<_>>();
-    assert_eq!(ids.len(), 7);
+    assert_eq!(ids.len(), 8);
+    let cache_id = |line: &str| {
+        line.split_whitespace()
+            .find(|field| field.starts_with("cache_id="))
+            .unwrap()
+            .to_owned()
+    };
+    let first_id = cache_id(logs[0]);
+    let parsed_id = first_id
+        .strip_prefix("cache_id=\"")
+        .unwrap()
+        .trim_end_matches('"');
+    uuid::Uuid::parse_str(parsed_id).unwrap();
+    for log in &logs[..7] {
+        assert!(log.contains("cache_entries=4"));
+        assert!(log.contains("cache_bytes=20"));
+    }
+    for log in &logs[..6] {
+        assert_eq!(cache_id(log), first_id);
+    }
+    assert_ne!(cache_id(logs[6]), first_id);
+    assert!(logs[7].contains("cache_id=\"-\""));
+    assert!(logs[7].contains("cache_entries=0"));
+    assert!(logs[7].contains("cache_bytes=0"));
 }
 
 #[test]

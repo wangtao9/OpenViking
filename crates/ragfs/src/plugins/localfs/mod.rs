@@ -1662,7 +1662,7 @@ impl FileSystem for LocalFileSystem {
         }
         .await;
         cache_stats.log(
-            self.grep_cache.is_some(),
+            self.grep_cache.as_deref(),
             !options.content_callbacks.is_empty(),
             result.is_err(),
         );

@@ -35,8 +35,16 @@ impl GrepCacheStats {
         )
     }
 
-    pub(super) fn log(&self, enabled: bool, callbacks: bool, failed: bool) {
+    pub(super) fn log(&self, cache: Option<&GrepCache>, callbacks: bool, failed: bool) {
         let (hits, misses, rate) = self.snapshot();
+        let enabled = cache.is_some();
+        let (cache_id, cache_entries, cache_bytes) = match cache {
+            Some(cache) => {
+                let (entries, bytes) = cache.usage();
+                (cache.id.as_str(), entries, bytes)
+            }
+            None => ("-", 0, 0),
+        };
         let status = if !enabled {
             "disabled"
         } else if callbacks {
@@ -52,6 +60,9 @@ impl GrepCacheStats {
                 operation = "grep",
                 grep_id,
                 cache_enabled = enabled,
+                cache_id,
+                cache_entries,
+                cache_bytes,
                 cache_status = status,
                 cache_hits = hits,
                 cache_misses = misses,
@@ -64,6 +75,9 @@ impl GrepCacheStats {
                 operation = "grep",
                 grep_id,
                 cache_enabled = enabled,
+                cache_id,
+                cache_entries,
+                cache_bytes,
                 cache_status = status,
                 cache_hits = hits,
                 cache_misses = misses,
@@ -75,27 +89,46 @@ impl GrepCacheStats {
 }
 
 pub(super) struct GrepCache {
+    id: String,
     ttl: Duration,
     max_file_bytes: usize,
-    entries: Mutex<LruCache<PathBuf, (Instant, Arc<[u8]>)>>,
+    data: Mutex<GrepCacheData>,
+}
+
+struct GrepCacheData {
+    entries: LruCache<PathBuf, (Instant, Arc<[u8]>)>,
+    bytes: usize,
 }
 
 impl GrepCache {
     pub(super) fn new(ttl: Duration, max_entries: usize, max_file_bytes: usize) -> Self {
         Self {
+            id: uuid::Uuid::new_v4().to_string(),
             ttl,
             max_file_bytes,
-            entries: Mutex::new(LruCache::new(NonZeroUsize::new(max_entries).unwrap())),
+            data: Mutex::new(GrepCacheData {
+                entries: LruCache::new(NonZeroUsize::new(max_entries).unwrap()),
+                bytes: 0,
+            }),
         }
     }
 
+    /// Snapshot the bodies still held by the cache, including expired entries
+    /// that have not been accessed or evicted. Excludes in-flight reader copies.
+    pub(super) fn usage(&self) -> (usize, usize) {
+        let data = self.data.lock().unwrap();
+        (data.entries.len(), data.bytes)
+    }
+
     pub(super) fn get(&self, path: &Path) -> Option<Arc<[u8]>> {
-        let mut entries = self.entries.lock().unwrap();
-        let (started, bytes) = entries.get(path)?;
+        let mut data = self.data.lock().unwrap();
+        let (started, bytes) = data.entries.get(path)?;
         if started.elapsed() < self.ttl {
             return Some(Arc::clone(bytes));
         }
-        entries.pop(path);
+        if let Some((_, bytes)) = data.entries.pop(path) {
+            data.bytes -= bytes.len();
+        }
         None
     }
 
@@ -118,13 +151,20 @@ impl GrepCache {
             return;
         }
         if let Some(bytes) = reader.bytes {
-            let bytes = Arc::from(bytes);
-            let mut entries = self.entries.lock().unwrap();
+            let bytes: Arc<[u8]> = Arc::from(bytes);
+            let mut data = self.data.lock().unwrap();
             // Independent misses can finish out of order. Keep the newer read.
             if started.elapsed() < self.ttl
-                && entries.peek(path).is_none_or(|(other, _)| *other < started)
+                && data
+                    .entries
+                    .peek(path)
+                    .is_none_or(|(other, _)| *other < started)
             {
-                entries.put(path.to_owned(), (started, bytes));
+                let size = bytes.len();
+                if let Some((_, (_, old))) = data.entries.push(path.to_owned(), (started, bytes)) {
+                    data.bytes -= old.len();
+                }
+                data.bytes += size;
             }
         }
     }
@@ -216,20 +256,60 @@ mod tests {
     fn configured_capacity_evicts_least_recently_used_file() {
         let dir = tempfile::tempdir().unwrap();
         let cache = GrepCache::new(Duration::from_secs(180), 2, 4);
+        assert_eq!(cache.usage(), (0, 0));
         let paths = ["a", "b", "c"].map(|name| dir.path().join(name));
-        for path in &paths[..2] {
-            std::fs::write(path, b"body").unwrap();
+        for (path, content) in paths[..2].iter().zip([b"body".as_slice(), b"abc"]) {
+            std::fs::write(path, content).unwrap();
             cache.search_file(path, &File::open(path).unwrap(), |r| {
                 io::copy(r, &mut io::sink()).map(|_| ())
             });
         }
+        assert_eq!(cache.usage(), (2, 7));
         assert!(cache.get(&paths[0]).is_some());
-        std::fs::write(&paths[2], b"body").unwrap();
+        std::fs::write(&paths[2], b"xy").unwrap();
         cache.search_file(&paths[2], &File::open(&paths[2]).unwrap(), |r| {
             io::copy(r, &mut io::sink()).map(|_| ())
         });
         assert!(cache.get(&paths[0]).is_some());
         assert!(cache.get(&paths[1]).is_none());
         assert!(cache.get(&paths[2]).is_some());
+        assert_eq!(cache.usage(), (2, 6));
+    }
+
+    #[test]
+    fn usage_tracks_replacement_and_lazy_expiry_with_active_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("body");
+        let cache = Arc::new(GrepCache::new(Duration::from_secs(180), 2, 8));
+        let clone = Arc::clone(&cache);
+        let other = GrepCache::new(Duration::from_secs(180), 2, 8);
+        assert_eq!(cache.id, clone.id);
+        assert_ne!(cache.id, other.id);
+        std::fs::write(&path, b"four").unwrap();
+        cache.search_file(&path, &File::open(&path).unwrap(), |r| {
+            io::copy(r, &mut io::sink()).map(|_| ())
+        });
+        assert_eq!(cache.usage(), (1, 4));
+        let active = cache.get(&path).unwrap();
+        std::fs::write(&path, b"xx").unwrap();
+        cache.search_file(&path, &File::open(&path).unwrap(), |r| {
+            io::copy(r, &mut io::sink()).map(|_| ())
+        });
+        assert_eq!(cache.usage(), (1, 2));
+        assert_eq!(&*active, b"four");
+        cache
+            .data
+            .lock()
+            .unwrap()
+            .entries
+            .peek_mut(&path)
+            .unwrap()
+            .0 = Instant::now() - cache.ttl;
+        // Expiration alone does not remove a body until it is accessed.
+        assert_eq!(cache.usage(), (1, 2));
+        assert!(cache.get(&path).is_none());
+        assert_eq!(cache.usage(), (0, 0));
+        assert_eq!(&*active, b"four");
+        assert_eq!(other.usage(), (0, 0));
     }
 }

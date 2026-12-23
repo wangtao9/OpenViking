@@ -152,6 +152,9 @@ impl SafeLogFields {
                 | "cache_hits"
                 | "cache_misses"
                 | "cache_hit_rate"
+                | "cache_id"
+                | "cache_entries"
+                | "cache_bytes"
         )
     }
 }
