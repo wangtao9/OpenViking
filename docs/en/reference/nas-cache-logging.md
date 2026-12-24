@@ -83,23 +83,22 @@ Cache rows retain child data, not open directory handles.
 ## Per-invocation logs
 
 Each LocalFS native grep emits two INFO events to the configured Rust log target,
-with `cache_type="content"` and `cache_type="dir"`, sharing one `grep_id`.
+with `cache_type="content"` and `cache_type="dir"`.
 
 ```text
-message="nas cache summary" cache_bytes=20 cache_enabled=true cache_entries=4 cache_hit_rate=0.8 cache_hits=4 cache_id="content UUID" cache_misses=1 cache_status="active" cache_type="content" failed=false grep_id="invocation UUID" operation="grep"
-message="nas cache summary" cache_bytes=185 cache_enabled=true cache_entries=1 cache_hit_rate=1.0 cache_hits=1 cache_id="directory UUID" cache_misses=0 cache_status="active" cache_type="dir" failed=false grep_id="invocation UUID" operation="grep"
+message="nas cache summary" cache_bytes=20 cache_entries=4 cache_hits=4 cache_id="content UUID" cache_misses=1 cache_status="active" cache_type="content" failed=false operation="grep"
+message="nas cache summary" cache_bytes=185 cache_entries=1 cache_hits=1 cache_id="directory UUID" cache_misses=0 cache_status="active" cache_type="dir" failed=false operation="grep"
 ```
 
 - `cache_id`: stable UUID per cache; independent mounts, types and recreated caches have distinct IDs.
 - `cache_hits` / `cache_misses`: per-invocation file lookups for content, directory lookups for dir.
-- `cache_hit_rate`: hits/(hits+misses), 0–1. Content misses include ineligible files
-  and do not guarantee successful file opens or reads.
+  Content misses include ineligible files and files that fail to open or read.
 - `cache_entries` / `cache_bytes`: incrementally maintained whole-cache snapshots,
   without traversing entries. Entries count files or directory rows, respectively;
   bytes count content or estimated child data size. Expired retained entries are included, but
   bookkeeping, allocator overhead and in-flight reads are excluded. This is not RSS.
-- `cache_status`: `disabled`, `bypassed` for callbacks, or `no_lookups` for no queries
-  omit the rate; do not treat them as zero-percent hits.
+- `cache_status`: `disabled` for a cache that is off, `bypassed` when the scan bypasses
+  it, `no_lookups` when no lookups occurred, or `active` when lookups occurred.
 - `failed`: native invocation returned an error. The header carries pid;
   HTTP request_id is not propagated and may show `-`.
 
@@ -108,8 +107,8 @@ rg 'nas cache summary' /path/to/openviking.log
 ```
 
 Multi-scope OV requests can emit multiple pairs. Other backends and the Python
-fallback do not emit these logs. Group by cache_type and aggregate sums of hits
-and misses, rather than averaging ratios or mixing cache types. Deduplicate
+fallback do not emit these logs. For each cache_type with lookups, calculate
+the hit rate as sum(hits)/(sum(hits)+sum(misses)). Deduplicate
 cache_id to count observed caches; sum only the latest usage snapshot per ID.
 Unused caches do not appear and historical IDs can belong to destroyed instances,
 so logs do not constitute a complete inventory of live caches.

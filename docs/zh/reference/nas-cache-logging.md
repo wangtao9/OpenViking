@@ -79,22 +79,21 @@ Python 的 `storage.agfs.content_cache` 是另一份文本读取缓存，不受�
 ## 每条 grep 的日志
 
 每次 LocalFS 原生 grep 完成后，使用 OV 配置的 Rust 日志目标输出两条 INFO 日志，
-分别带 `cache_type="content"` 和 `cache_type="dir"`；两条共享同一 `grep_id`。
+分别带 `cache_type="content"` 和 `cache_type="dir"`。
 
 ```text
-message="nas cache summary" cache_bytes=20 cache_enabled=true cache_entries=4 cache_hit_rate=0.8 cache_hits=4 cache_id="正文实例UUID" cache_misses=1 cache_status="active" cache_type="content" failed=false grep_id="调用UUID" operation="grep"
-message="nas cache summary" cache_bytes=185 cache_enabled=true cache_entries=1 cache_hit_rate=1.0 cache_hits=1 cache_id="目录实例UUID" cache_misses=0 cache_status="active" cache_type="dir" failed=false grep_id="调用UUID" operation="grep"
+message="nas cache summary" cache_bytes=20 cache_entries=4 cache_hits=4 cache_id="正文实例UUID" cache_misses=1 cache_status="active" cache_type="content" failed=false operation="grep"
+message="nas cache summary" cache_bytes=185 cache_entries=1 cache_hits=1 cache_id="目录实例UUID" cache_misses=0 cache_status="active" cache_type="dir" failed=false operation="grep"
 ```
 
 - `cache_id`：缓存创建时分配的固定 UUID；不同类型、独立挂载、重新创建都有新 ID。
-- `cache_hits` / `cache_misses`：本次调用的计数。正文按文件计数；目录按被访问的目录计数。
-- `cache_hit_rate`：hits / (hits + misses)，0～1。正文未命中也包含无法入缓存的文件，
-  未命中不保证最终成功打开或读取。
+- `cache_hits` / `cache_misses`：本次调用的计数，正文按文件计数，目录按被访问的目录计数。
+  正文未命中也包含无法入缓存、打开失败或读取失败的文件。
 - `cache_entries` / `cache_bytes`：整份缓存的瞬时容量快照，按增量计数，采样不遍历全部条目。
   正文 entries 是文件数，目录 entries 是目录行数；bytes 分别是正文总字节数和目录 children 的估算大小。
   包含未移除的过期条目，不包含管理结构、分配器及在途读取开销，不等于进程 RSS。
-- `cache_status`：`disabled` 为未开启，`bypassed` 为内容回调，`no_lookups` 为没有查询。
-  这些状态不输出命中率，不能当作 0%。
+- `cache_status`：`disabled` 表示缓存关闭，`bypassed` 表示本次绕过缓存，
+  `no_lookups` 表示没有查询，`active` 表示发生了缓存查询。
 - `failed`：本次原生调用是否返回错误。公共日志头中的 pid 标识进程；
   HTTP request_id 未传播到这里，可能显示 `-`。
 
@@ -103,7 +102,7 @@ rg 'nas cache summary' /path/to/openviking.log
 ```
 
 一个 OV 请求搜索多个范围时可能有多组日志。其他后端和 Python grep 回退路径不输出此日志。
-统计命中率时按 cache_type 分组，以 sum(hits)/(sum(hits)+sum(misses)) 计算，
-不要平均比例或混合两个类型。按 cache_id 去重可数出窗口内使用过的独立缓存；
+统计命中率时按 cache_type 分组，查询次数大于零时用 sum(hits)/(sum(hits)+sum(misses)) 计算。
+按 cache_id 去重可数出窗口内使用过的独立缓存；
 合计容量时每个 ID 只取最近的快照，不能累加历史快照。未执行 grep 的缓存不会出现，
 历史 ID 也可能属于已销毁实例，因此日志不是当前存活缓存的完整清单。

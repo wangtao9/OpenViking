@@ -111,76 +111,38 @@ impl CacheStats {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn log(
-        &self,
-        info: Option<(&str, usize, usize)>,
-        kind: &str,
-        grep_id: &str,
-        callbacks: bool,
-        failed: bool,
-    ) {
+    fn log(&self, info: Option<(&str, usize, usize)>, kind: &str, callbacks: bool, failed: bool) {
         let hits = self.hits.load(Ordering::Relaxed);
         let misses = self.misses.load(Ordering::Relaxed);
-        let enabled = info.is_some();
         let (cache_id, entries, bytes) = info.unwrap_or(("-", 0, 0));
-        let status = if !enabled {
+        let status = if info.is_none() {
             "disabled"
         } else if callbacks {
             "bypassed"
-        } else if hits + misses == 0 {
+        } else if hits == 0 && misses == 0 {
             "no_lookups"
         } else {
             "active"
         };
-        if hits + misses > 0 {
-            tracing::info!(
-                operation = "grep",
-                grep_id,
-                cache_type = kind,
-                cache_enabled = enabled,
-                cache_id,
-                cache_entries = entries,
-                cache_bytes = bytes,
-                cache_status = status,
-                cache_hits = hits,
-                cache_misses = misses,
-                cache_hit_rate = hits as f64 / (hits + misses) as f64,
-                failed,
-                "nas cache summary",
-            );
-        } else {
-            tracing::info!(
-                operation = "grep",
-                grep_id,
-                cache_type = kind,
-                cache_enabled = enabled,
-                cache_id,
-                cache_entries = entries,
-                cache_bytes = bytes,
-                cache_status = status,
-                cache_hits = hits,
-                cache_misses = misses,
-                failed,
-                "nas cache summary",
-            );
-        }
+        tracing::info!(
+            operation = "grep",
+            cache_type = kind,
+            cache_id,
+            cache_entries = entries,
+            cache_bytes = bytes,
+            cache_status = status,
+            cache_hits = hits,
+            cache_misses = misses,
+            failed,
+            "nas cache summary",
+        );
     }
 }
 
+#[derive(Default)]
 pub(super) struct NasCacheStats {
     pub(super) content: CacheStats,
     pub(super) dir: CacheStats,
-    grep_id: String,
-}
-
-impl Default for NasCacheStats {
-    fn default() -> Self {
-        Self {
-            content: CacheStats::default(),
-            dir: CacheStats::default(),
-            grep_id: uuid::Uuid::new_v4().to_string(),
-        }
-    }
 }
 
 impl NasCacheStats {
@@ -193,14 +155,8 @@ impl NasCacheStats {
             let (entries, bytes) = cache.usage();
             (cache.id.as_str(), entries, bytes)
         });
-        self.content
-            .log(content, "content", &self.grep_id, callbacks, failed);
-        self.dir.log(
-            lists,
-            "dir",
-            &self.grep_id,
-            callbacks || dir_bypassed,
-            failed,
-        );
+        self.content.log(content, "content", callbacks, failed);
+        self.dir
+            .log(lists, "dir", callbacks || dir_bypassed, failed);
     }
 }

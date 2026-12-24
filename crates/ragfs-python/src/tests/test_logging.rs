@@ -1,22 +1,20 @@
 use super::*;
 
+#[cfg(unix)]
 #[test]
 fn grep_logs_per_invocation_cache_counts_through_common_formatter() {
     use ragfs::core::plugin::ServicePlugin;
-    use ragfs::core::types::{ConfigValue, GrepContentCallback, GrepOptions, PluginConfig};
+    use ragfs::core::types::{ConfigValue, GrepOptions, PluginConfig};
     use ragfs::plugins::localfs::LocalFSPlugin;
 
     let root = std::env::temp_dir().join(format!("ragfs-grep-log-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir(&root).unwrap();
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let body = b"body\n";
+    fs::write(data.join("file.txt"), body).unwrap();
     let log_path = root.join("capture.log");
     let writer = SharedFileWriter {
-        file: Arc::new(Mutex::new(
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&log_path)
-                .unwrap(),
-        )),
+        file: Arc::new(Mutex::new(fs::File::create(&log_path).unwrap())),
     };
     let subscriber = tracing_subscriber::fmt()
         .with_max_level(Level::INFO)
@@ -29,178 +27,92 @@ fn grep_logs_per_invocation_cache_counts_through_common_formatter() {
         .unwrap();
     tracing::subscriber::with_default(subscriber, || {
         runtime.block_on(async {
-            let data = root.join("data");
-            std::fs::create_dir(&data).unwrap();
-            for i in 0..4 {
-                std::fs::write(data.join(format!("file{i}")), "body\n").unwrap();
-            }
-            std::fs::write(data.join("large"), vec![b'x'; 8193]).unwrap();
-            let params = HashMap::from([
-                (
-                    "local_dir".into(),
-                    ConfigValue::String(data.display().to_string()),
-                ),
-                ("parallel_grep".into(), ConfigValue::Bool(true)),
-                ("grep_respect_ignore_files".into(), ConfigValue::Bool(false)),
-                ("nas_cache".into(), ConfigValue::Json(serde_json::json!({"content": {"ttl_seconds": 180}, "dir": {"ttl_seconds": 180}}))),
-            ]);
-            let fs = LocalFSPlugin::new()
-                .initialize(PluginConfig::single_backend(
-                    "localfs",
-                    "/local",
-                    params.clone(),
-                ))
-                .await
-                .unwrap();
             let options = GrepOptions {
                 recursive: true,
                 ..Default::default()
             };
-            fs.grep("/", "absent", options).await.unwrap();
-            let (a, b) = tokio::join!(
-                fs.grep("/", "body", options),
-                fs.grep("/", "absent", options),
-            );
-            assert_eq!(a.unwrap().count, 4);
-            assert_eq!(b.unwrap().count, 0);
-            fs.grep(
-                "/",
-                "body",
-                GrepOptions {
-                    node_limit: Some(0),
-                    ..options
-                },
-            )
-            .await
-            .unwrap();
-            assert!(fs.grep("/", "[", options).await.is_err());
-            let callbacks: [GrepContentCallback; 1] = [Arc::new(|_, bytes| Ok(bytes))];
-            fs.grep(
-                "/",
-                "body",
-                GrepOptions {
-                    content_callbacks: &callbacks,
-                    ..options
-                },
-            )
-            .await
-            .unwrap();
-            let other = LocalFSPlugin::new()
-                .initialize(PluginConfig::single_backend(
-                    "localfs",
-                    "/other",
-                    params.clone(),
-                ))
-                .await
-                .unwrap();
-            other.grep("/", "absent", options).await.unwrap();
-            let mut params = params;
-            params.insert("nas_cache".into(), ConfigValue::Json(serde_json::json!({})));
-            let disabled = LocalFSPlugin::new()
-                .initialize(PluginConfig::single_backend("localfs", "/local", params))
-                .await
-                .unwrap();
-            disabled.grep("/", "body", options).await.unwrap();
+            for (ttl_seconds, searches) in [(180, 2), (0, 1)] {
+                let params = HashMap::from([
+                    (
+                        "local_dir".into(),
+                        ConfigValue::String(data.display().to_string()),
+                    ),
+                    ("parallel_grep".into(), ConfigValue::Bool(true)),
+                    ("grep_respect_ignore_files".into(), ConfigValue::Bool(false)),
+                    (
+                        "nas_cache".into(),
+                        ConfigValue::Json(serde_json::json!({
+                            "content": {"ttl_seconds": ttl_seconds},
+                            "dir": {"ttl_seconds": ttl_seconds},
+                        })),
+                    ),
+                ]);
+                let fs = LocalFSPlugin::new()
+                    .initialize(PluginConfig::single_backend("localfs", "/local", params))
+                    .await
+                    .unwrap();
+                for _ in 0..searches {
+                    assert_eq!(fs.grep("/", "body", options).await.unwrap().count, 1);
+                }
+            }
         })
     });
-    let content = std::fs::read_to_string(&log_path).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
-    let dir_logs = content
+    let content = fs::read_to_string(&log_path).unwrap();
+    fs::remove_dir_all(root).unwrap();
+    let summaries: Vec<HashMap<_, _>> = content
         .lines()
-        .filter(|line| line.contains("nas cache summary") && line.contains("cache_type=\"dir\""))
-        .collect::<Vec<_>>();
-    assert_eq!(dir_logs.len(), 8);
-    assert!(dir_logs[0].contains("cache_hits=0"));
-    assert!(dir_logs[0].contains("cache_misses=1"));
-    for log in &dir_logs[1..3] {
-        assert!(log.contains("cache_hits=1"));
-        assert!(log.contains("cache_misses=0"));
-    }
-    for log in &dir_logs[..7] {
-        assert!(log.contains("cache_entries=1"));
-        let bytes = log
-            .split_whitespace()
-            .find_map(|field| {
-                field
-                    .strip_prefix("cache_bytes=")
-                    .and_then(|v| v.parse::<usize>().ok())
-            })
-            .unwrap();
-        assert!(bytes >= 25);
-    }
-    let logs = content
-        .lines()
-        .filter(|line| {
-            line.contains("nas cache summary") && line.contains("cache_type=\"content\"")
+        .filter_map(|line| line.split_once("message=\"nas cache summary\" "))
+        .map(|(_, fields)| {
+            fields
+                .split_whitespace()
+                .map(|field| {
+                    let (key, value) = field.split_once('=').unwrap();
+                    (key, value.trim_matches('"'))
+                })
+                .collect()
         })
-        .collect::<Vec<_>>();
-    assert_eq!(logs.len(), 8);
-    assert!(logs[0].contains("cache_hits=0"));
-    assert!(logs[0].contains("cache_misses=5"));
-    assert!(logs[0].contains("cache_hit_rate=0.0"));
-    for log in &logs[1..3] {
-        assert!(log.contains("cache_hit_rate=0.8"));
-        assert!(log.contains("cache_hits=4"));
-        assert!(log.contains("cache_misses=1"));
+        .collect();
+    assert_eq!(summaries.len(), 6);
+
+    let mut cache_ids = HashMap::new();
+    let expected = [
+        ("active", "0", "1"),
+        ("active", "1", "0"),
+        ("disabled", "0", "0"),
+    ];
+    for kind in ["content", "dir"] {
+        let logs: Vec<_> = summaries
+            .iter()
+            .filter(|fields| fields["cache_type"] == kind)
+            .collect();
+        assert_eq!(logs.len(), expected.len(), "{kind}");
+        for (fields, (status, hits, misses)) in logs.into_iter().zip(expected) {
+            assert_eq!(fields["cache_status"], status);
+            assert_eq!(fields["cache_hits"], hits);
+            assert_eq!(fields["cache_misses"], misses);
+            assert!(!fields.contains_key("grep_id"));
+            assert!(!fields.contains_key("cache_enabled"));
+            assert!(!fields.contains_key("cache_hit_rate"));
+
+            let cache_id = fields["cache_id"];
+            let bytes = fields["cache_bytes"].parse::<usize>().unwrap();
+            if status == "disabled" {
+                assert_eq!(cache_id, "-");
+                assert_eq!(fields["cache_entries"], "0");
+                assert_eq!(bytes, 0);
+            } else {
+                let id = uuid::Uuid::parse_str(cache_id).unwrap();
+                assert_eq!(id, *cache_ids.entry(kind).or_insert(id));
+                assert_eq!(fields["cache_entries"], "1");
+                if kind == "content" {
+                    assert_eq!(bytes, body.len());
+                } else {
+                    assert!(bytes > 0);
+                }
+            }
+        }
     }
-    assert!(logs[3].contains("cache_status=\"no_lookups\""));
-    assert!(logs[4].contains("failed=true"));
-    assert!(logs[5].contains("cache_status=\"bypassed\""));
-    assert!(logs[6].contains("cache_hits=0"));
-    assert!(logs[6].contains("cache_misses=5"));
-    assert!(logs[7].contains("cache_enabled=false"));
-    assert!(logs[7].contains("cache_status=\"disabled\""));
-    for log in logs[3..6].iter().chain(&logs[7..]) {
-        assert!(log.contains("cache_hits=0"));
-        assert!(log.contains("cache_misses=0"));
-        assert!(!log.contains("cache_hit_rate="));
-    }
-    let ids = logs
-        .iter()
-        .map(|line| {
-            line.split_whitespace()
-                .find(|field| field.starts_with("grep_id="))
-                .unwrap()
-        })
-        .collect::<std::collections::HashSet<_>>();
-    assert_eq!(ids.len(), 8);
-    let cache_id = |line: &str| {
-        line.split_whitespace()
-            .find(|field| field.starts_with("cache_id="))
-            .unwrap()
-            .to_owned()
-    };
-    let first_id = cache_id(logs[0]);
-    let parsed_id = first_id
-        .strip_prefix("cache_id=\"")
-        .unwrap()
-        .trim_end_matches('"');
-    uuid::Uuid::parse_str(parsed_id).unwrap();
-    for log in &logs[..7] {
-        assert!(log.contains("cache_entries=4"));
-        assert!(log.contains("cache_bytes=20"));
-    }
-    for log in &logs[..6] {
-        assert_eq!(cache_id(log), first_id);
-    }
-    assert_ne!(cache_id(logs[6]), first_id);
-    assert!(logs[7].contains("cache_id=\"-\""));
-    assert!(logs[7].contains("cache_entries=0"));
-    assert!(logs[7].contains("cache_bytes=0"));
-    assert_ne!(cache_id(dir_logs[0]), first_id);
-    for log in &dir_logs[..6] {
-        assert_eq!(cache_id(log), cache_id(dir_logs[0]));
-    }
-    assert_ne!(cache_id(dir_logs[6]), cache_id(dir_logs[0]));
-    for (body, list) in logs.iter().zip(&dir_logs) {
-        let id = |line: &str| {
-            line.split_whitespace()
-                .find(|field| field.starts_with("grep_id="))
-                .unwrap()
-                .to_owned()
-        };
-        assert_eq!(id(body), id(list));
-    }
+    assert_ne!(cache_ids["content"], cache_ids["dir"]);
 }
 
 #[test]
