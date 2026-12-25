@@ -74,6 +74,8 @@ from openviking_cli.exceptions import (
 )
 from openviking_cli.utils.uri import VikingURI
 
+from ._tree import read_indexed_tree
+
 
 def _slice_read_text(text: str, offset: int, limit: int) -> str:
     """Slice cached full text by lines without changing the legacy semantics."""
@@ -2423,6 +2425,7 @@ class _OpsMixin:
         include_abstract: Optional[bool] = None,
         include_overview: bool = False,
         overview_limit: int = 4000,
+        use_indexed_tree: bool = False,
     ) -> List[Dict[str, Any]]:
         """
         Recursively list all contents (includes rel_path).
@@ -2458,6 +2461,7 @@ class _OpsMixin:
             offset=offset,
             sort_by=sort_by,
             sort_order=sort_order,
+            use_indexed_tree=use_indexed_tree,
             ctx=ctx,
         )
         return await self._finalize_listing_entries(
@@ -2483,20 +2487,51 @@ class _OpsMixin:
         sort_order: str = "asc",
         ctx: Optional[RequestContext] = None,
         directories_only: bool = False,
+        use_indexed_tree: bool = False,
     ) -> List[Dict[str, Any]]:
         """Recursively list all contents (original format)."""
-        result = []
-        async for entry, entry_uri in self._iter_visible_tree_entries(
-            uri,
-            show_all_hidden=show_all_hidden,
-            directories_only=directories_only,
-            node_limit=node_limit,
-            level_limit=level_limit,
-            offset=offset,
-            sort_by=sort_by,
-            sort_order=sort_order,
-            ctx=ctx,
+        walk_kwargs = {
+            "show_all_hidden": show_all_hidden,
+            "directories_only": directories_only,
+            "node_limit": node_limit,
+            "level_limit": level_limit,
+            "offset": offset,
+            "sort_by": sort_by,
+            "sort_order": sort_order,
+            "ctx": ctx,
+        }
+        visible = None
+        if (
+            use_indexed_tree
+            and node_limit != 0
+            and not show_all_hidden
+            and sort_by is None
+            and sort_order == "asc"
         ):
+            indexed = await read_indexed_tree(
+                self,
+                uri,
+                level_limit=level_limit,
+                directories_only=directories_only,
+                ctx=self._ctx_or_default(ctx),
+            )
+            if indexed is not None:
+                visible = [
+                    item
+                    async for item in self._iter_visible_tree_entries(
+                        uri, indexed_entries=indexed, **walk_kwargs
+                    )
+                ]
+                try:
+                    await self._hydrate_indexed_tree(visible)
+                except Exception as exc:
+                    logger.info("Indexed tree metadata changed, using AGFS: %s", type(exc).__name__)
+                    visible = None
+        if visible is None:
+            visible = [item async for item in self._iter_visible_tree_entries(uri, **walk_kwargs)]
+
+        result = []
+        for entry, entry_uri in visible:
             info = entry["info"]
             if entry.get("access") == "denied":
                 result.append(
@@ -2524,6 +2559,25 @@ class _OpsMixin:
             )
             result.append(new_entry)
         return result
+
+    async def _hydrate_indexed_tree(self, entries: List[tuple[Dict[str, Any], str]]) -> None:
+        async def hydrate(entry: Dict[str, Any]) -> None:
+            info = await self._async_agfs.stat(entry["path"])
+            if info.get("isDir") is not entry["info"]["isDir"]:
+                raise ValueError("indexed tree node type changed")
+            entry["info"] = {
+                "name": entry["info"]["name"],
+                "isDir": info["isDir"],
+                "size": info["size"],
+                "mode": info["mode"],
+                "modTime": info["modTime"],
+            }
+
+        await bounded_map(
+            [entry for entry, _ in entries if entry.get("access") != "denied"],
+            hydrate,
+            concurrency=FILE_TASK_CONCURRENCY,
+        )
 
     # ========== Parent Directory Creation ==========
 

@@ -531,6 +531,11 @@ class VectorDBBackendConfig(BaseModel):
         ),
     )
 
+    enable_tree_listing: bool = Field(
+        default=False,
+        description="Allow this account's vector backend to enumerate indexed resource trees",
+    )
+
     enable_path_glob: Optional[bool] = Field(
         default=None,
         description=(

@@ -452,6 +452,7 @@ class _SingleAccountBackend:
         self._meta_data_cache: Dict[str, Any] = {}
         self._mode = self._adapter.mode
         self._enable_path_glob_override = getattr(config, "enable_path_glob", None)
+        self.enable_tree_listing = getattr(config, "enable_tree_listing", False) is True
         self._distance_metric = config.distance_metric
         self._sparse_weight = config.sparse_weight
         self._collection_name = config.name or "context"

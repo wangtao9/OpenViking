@@ -692,3 +692,97 @@ async def test_tree_filters_and_paginates_before_summary_reads(monkeypatch, fs):
             "viking://resources/dir-b",
             "viking://resources/dir-c",
         ]
+
+
+@pytest.fixture
+def indexed_tree(monkeypatch, fs):
+    from contextlib import nullcontext
+
+    from openviking.service.filesystem.service import FSService
+    from openviking_cli.utils.config.tree_config import TreeConfig
+
+    ctx = _default_ctx()
+    root = "viking://resources/docs"
+    records = [
+        {"id": "root", "uri": root, "level": 0, "account_id": ctx.account_id},
+        {"id": "readme", "uri": root + "/README.md", "level": 2, "account_id": ctx.account_id},
+        {"id": "child1", "uri": root + "/empty", "level": 1, "account_id": ctx.account_id},
+        {"id": "child0", "uri": root + "/empty", "level": 0, "account_id": ctx.account_id},
+        {"id": "hidden", "uri": root + "/.hidden", "level": 2, "account_id": ctx.account_id},
+    ]
+    backend = SimpleNamespace(
+        enable_tree_listing=True,
+        operation=nullcontext,
+        strict_count=AsyncMock(return_value=len(records)),
+        strict_query=AsyncMock(return_value=records),
+    )
+    monkeypatch.setattr(fs, "tree_config", TreeConfig(engine="auto", indexed_prefixes=[root + "/"]))
+    store = SimpleNamespace(get_account_backend=AsyncMock(return_value=backend))
+    monkeypatch.setattr(fs, "_get_vector_store", lambda: store)
+    monkeypatch.setattr(fs, "_ensure_traversable", AsyncMock())
+    physical = {
+        fs._uri_to_path(uri, ctx=ctx): make_entry(fs._uri_to_path(uri, ctx=ctx), is_dir=is_dir)
+        for uri, is_dir in [(root, True), (root + "/empty", True), (root + "/README.md", False)]
+    }
+    stat = AsyncMock(side_effect=lambda path, **_: dict(physical[path]["info"]))
+    monkeypatch.setattr(fs._async_agfs, "stat", stat)
+    disk_page = AsyncMock(
+        return_value=[dict(physical[fs._uri_to_path(root + "/empty", ctx=ctx)], rel_path="empty")]
+    )
+    monkeypatch.setattr(fs._async_agfs, "tree_directory", disk_page)
+    return SimpleNamespace(
+        service=FSService(viking_fs=fs),
+        ctx=ctx,
+        root=root,
+        backend=backend,
+        store=store,
+        records=records,
+        disk_page=disk_page,
+        stat=stat,
+    )
+
+
+@pytest.mark.asyncio
+async def test_indexed_tree_uses_tree_order_and_paginates_nodes(indexed_tree):
+    case = indexed_tree
+    first = await case.service.tree(case.root, case.ctx, level_limit=1, node_limit=1)
+    second = await case.service.tree(case.root, case.ctx, level_limit=1, node_limit=1, offset=1)
+
+    assert [(item["rel_path"], item["isDir"]) for item in first.entries] == [("empty", True)]
+    assert first.has_more
+    assert [(item["rel_path"], item["isDir"]) for item in second.entries] == [("README.md", False)]
+    assert not second.has_more
+    case.disk_page.assert_not_awaited()
+    assert case.store.get_account_backend.await_args.args == (case.ctx.account_id,)
+    assert case.backend.strict_query.await_args.kwargs["filter"] == And(
+        [Eq("account_id", case.ctx.account_id), PathScope("uri", case.root, depth=1)]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "problem", ["unsupported", "truncated", "count_changed", "foreign", "stale"]
+)
+async def test_indexed_tree_falls_back_before_returning_any_entries(indexed_tree, problem):
+    case = indexed_tree
+    if problem == "unsupported":
+        case.backend.enable_tree_listing = False
+    elif problem == "truncated":
+        case.backend.strict_query.return_value = case.records[:-1]
+    elif problem == "count_changed":
+        case.backend.strict_count.side_effect = [len(case.records), len(case.records) + 1]
+    elif problem == "foreign":
+        case.records[1]["account_id"] = "other"
+    elif problem == "stale":
+        stat = case.stat.side_effect
+
+        def stale_stat(path, **kwargs):
+            if path.endswith("/README.md"):
+                raise FileNotFoundError(path)
+            return stat(path, **kwargs)
+
+        case.stat.side_effect = stale_stat
+
+    page = await case.service.tree(case.root, case.ctx)
+    assert [entry["rel_path"] for entry in page.entries] == ["empty"]
+    case.disk_page.assert_awaited_once()
