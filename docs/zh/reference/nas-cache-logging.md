@@ -9,6 +9,7 @@ Python 的 `storage.agfs.content_cache` 是另一份文本读取缓存，不受�
   "storage": {
     "agfs": {
       "backend": "local_to_nas",
+      "grep_respect_ignore_files": false,
       "nas_cache": {
         "content": {
           "ttl_seconds": 180,
@@ -55,8 +56,7 @@ Python 的 `storage.agfs.content_cache` 是另一份文本读取缓存，不受�
 仍完整流式读取，但丢弃整行缓存，不保存截断的 children；恰好等于上限时可以缓存。
 热查询逐个查目录缓存，命中时跳过该目录的 opendir/readdir/releasedir。
 隐藏文件、深度和排除路径在读取 children 后应用；排除的子目录不会递归打开。
-普通 Unix grep 在关闭 ignore 文件探测时使用此遍历器
-（local_to_nas 默认关闭，local 可设 grep_respect_ignore_files=false）。
+在任一后端显式设置 `grep_respect_ignore_files: false` 后，普通 Unix grep 才会使用此遍历器。
 开启 ignore 规则或使用内容回调时保留原有遍历路径，目录日志标记为 bypassed。
 目前普通 read、ls 和 tree 尚未接入目录缓存。
 

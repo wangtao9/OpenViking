@@ -10,6 +10,7 @@ Python's `storage.agfs.content_cache` is a separate text-read cache.
   "storage": {
     "agfs": {
       "backend": "local_to_nas",
+      "grep_respect_ignore_files": false,
       "nas_cache": {
         "content": {
           "ttl_seconds": 180,
@@ -57,10 +58,9 @@ remain reusable. Directories exceeding max_children still stream all children,
 but discard the entire capture; no truncated row is cached. A directory with
 exactly max_children children is eligible for caching.
 A hit skips that directory's opendir/readdir/releasedir. Hidden, depth and exclusion
-filters apply before recursing. The cached walker serves ordinary Unix grep when
-ignore-file discovery is disabled (local_to_nas defaults to this behavior;
-local can set grep_respect_ignore_files=false). Ignore-enabled and callback
-scans use the original walker and report the directory cache as bypassed.
+filters apply before recursing. To use the cached walker for ordinary Unix grep,
+set `grep_respect_ignore_files: false` on either backend. Scans with ignore rules
+or content callbacks use the original walker and report the directory cache as bypassed.
 Ordinary read, ls and tree do not yet use this cache.
 
 - max_entries: maximum cached directories, default 10000.

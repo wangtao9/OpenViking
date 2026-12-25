@@ -103,6 +103,10 @@
           "title": "Name",
           "type": "string"
         },
+        "nas_cache": {
+          "$ref": "#/$defs/NasCacheConfig",
+          "description": "Per-mount native NAS content and direct-child directory caches. Each TTL defaults to zero (disabled); file changes can remain stale until expiry."
+        },
         "path": {
           "anyOf": [
             {
@@ -2042,7 +2046,7 @@
       "type": "object"
     },
     "FeishuConfig": {
-      "description": "Configuration for Feishu/Lark document parsing.\n\nAttributes:\n    app_id: Feishu app ID (can also be set via FEISHU_APP_ID env var)\n    app_secret: Feishu app secret (can also be set via FEISHU_APP_SECRET env var)\n    domain: Feishu API domain\n    max_rows_per_sheet: Maximum rows per sheet for spreadsheets\n    max_records_per_table: Maximum records per table for bitable\n    download_images: Whether to download images from documents\n    request_timeout: HTTP request timeout in seconds",
+      "description": "Configuration for Feishu/Lark document parsing.\n\nAttributes:\n    app_id: Feishu app ID (can also be set via FEISHU_APP_ID env var)\n    app_secret: Feishu app secret (can also be set via FEISHU_APP_SECRET env var)\n    domain: Feishu API domain\n    max_concurrent: Cluster-owned per-identity in-flight Feishu API request ceiling\n    max_rows_per_sheet: Maximum rows per sheet for spreadsheets\n    max_records_per_table: Maximum records per table for bitable\n    download_images: Whether to download images from documents\n    request_timeout: HTTP request timeout in seconds",
       "properties": {
         "app_id": {
           "default": "",
@@ -3149,6 +3153,78 @@
         "output"
       ],
       "title": "ModelPrice",
+      "type": "object"
+    },
+    "NasCacheConfig": {
+      "additionalProperties": false,
+      "description": "Independent per-mount file-content and direct-child directory caches.",
+      "properties": {
+        "content": {
+          "$ref": "#/$defs/NasContentCacheConfig"
+        },
+        "dir": {
+          "$ref": "#/$defs/NasDirectoryCacheConfig"
+        }
+      },
+      "title": "NasCacheConfig",
+      "type": "object"
+    },
+    "NasContentCacheConfig": {
+      "additionalProperties": false,
+      "description": "Raw file contents cached by the native NAS filesystem.",
+      "properties": {
+        "max_entries": {
+          "default": 20000,
+          "exclusiveMinimum": 0,
+          "maximum": 9223372036854775807,
+          "title": "Max Entries",
+          "type": "integer"
+        },
+        "max_entry_bytes": {
+          "default": 16384,
+          "exclusiveMinimum": 0,
+          "maximum": 9223372036854775807,
+          "title": "Max Entry Bytes",
+          "type": "integer"
+        },
+        "ttl_seconds": {
+          "default": 0,
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "title": "Ttl Seconds",
+          "type": "integer"
+        }
+      },
+      "title": "NasContentCacheConfig",
+      "type": "object"
+    },
+    "NasDirectoryCacheConfig": {
+      "additionalProperties": false,
+      "description": "Immediate child names and types cached per directory path.",
+      "properties": {
+        "max_children": {
+          "default": 5000,
+          "exclusiveMinimum": 0,
+          "maximum": 9223372036854775807,
+          "title": "Max Children",
+          "type": "integer"
+        },
+        "max_entries": {
+          "default": 10000,
+          "exclusiveMinimum": 0,
+          "maximum": 9223372036854775807,
+          "title": "Max Entries",
+          "type": "integer"
+        },
+        "ttl_seconds": {
+          "default": 0,
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "title": "Ttl Seconds",
+          "type": "integer"
+        }
+      },
+      "title": "NasDirectoryCacheConfig",
       "type": "object"
     },
     "OAuthConfig": {
