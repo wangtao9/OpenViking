@@ -179,3 +179,21 @@ ov acl set viking://resources/project-a --acl-mode restricted
 - [Multi-Tenant](./11-multi-tenant.md) - Account, user, and role boundaries
 - [Viking URI](./04-viking-uri.md) - URI namespaces
 - [Retrieval](./07-retrieval.md) - Hierarchical retrieval flow
+
+## Native VikingDB inheritance with reset
+
+The native model stores explicit permissions in `acl_grants` and computes effective values in VikingDB:
+
+```json
+{"inheritance_path_field":"uri","inheritance_fields":[{"field_name":"acl_grants","inheritance_mode":"union","cut_when":{"field_name":"acl_mode","equals":"restricted"}}]}
+```
+
+The raw string `restricted` cuts ancestor contributions and retains the node's own grants. Missing explicit grants remain missing; `[]` contributes an empty set without resetting inheritance. A restricted node without grants still creates a boundary and denies access until another grant applies.
+
+Only one L0/L1/L2 record at each URI declares ACL. Ingestion preserves that record, and ACL changes update it alone. Search uses server-selected effective grants. Reports read direct grants from raw storage and inherited permissions from the parent's effective value. An unindexed raw boundary or disappearing model capability raises an error.
+
+Activation requires a ready `SHINH002` model with matching configuration and canonical ACL records from private VikingDB. A new schema field alone does not activate this path. The adapter defines the `GetIndex.Result.FieldInheritanceModel` capability contract; deployment services must publish and verify that metadata. Other backends retain materialized inheritance.
+
+Convert a raw legacy export into a separate collection/model with `python -m openviking.storage.acl_migration input.jsonl output.jsonl`. Conversion uses direct grants and mode, excludes inherited grants, and rejects conflicting semantic copies. Ambiguous legacy empty values remain `[]`. It leaves the source unchanged and refuses to overwrite output. Deploy the new reader first, build and accept the new model against a real service, then switch reads while retaining the legacy model and snapshot for rollback.
+
+VikingDB path updates recompute contribution scopes while retaining grants and mode, without depth tokens. OpenViking filesystem copy/move keeps destination ACL policy: existing destinations retain their permissions, new destinations inherit their parent, and private destinations have no ACL. Moves are eventually consistent across records.

@@ -165,6 +165,25 @@ ov acl revoke viking://resources/project-a --principal user:bob
 ov acl set viking://resources/project-a --acl-mode restricted
 ```
 
+
+## VikingDB 原生带截断继承
+
+新模型用 `acl_grants` 保存显式授权，并由 VikingDB 计算有效值。配置为：
+
+```json
+{"inheritance_path_field":"uri","inheritance_fields":[{"field_name":"acl_grants","inheritance_mode":"union","cut_when":{"field_name":"acl_mode","equals":"restricted"}}]}
+```
+
+`acl_mode` 以原始字符串精确比较；`restricted` 截断祖先贡献，且保留本节点的授权。无显式grants保持字段缺失，显式 `[]` 是空集合，不触发截断。restricted 节点没有 grants 时仍建立边界，节点及无额外授权的后代有效权限为空。
+
+每个 URI 的 L0/L1/L2 记录只允许一条显式 ACL 声明。普通写入保留这条声明，ACL 更新只写规范记录。查询使用服务端有效 `acl_grants`；ACL 报告的 direct 来自原始记录，inherited 来自父节点有效值。未索引的原始边界或丢失的模型能力会返回错误。
+
+原生路径只在 private VikingDB 发布已就绪的 `SHINH002` 模型、对应配置和规范记录能力后启用；仅创建 `acl_grants` 字段不会启用它。当前接入定义了 `GetIndex.Result.FieldInheritanceModel` 能力契约，部署服务还需发布并验证该元信息。旧后端继续使用物化继承。
+
+原始快照可用 `python -m openviking.storage.acl_migration input.jsonl output.jsonl` 转换到新 collection/model。只转换旧 direct+mode，排除 inherited，重复语义层的旧声明必须一致；无法区分默认值与显式空值时保留 `[]`。转换不修改源文件，也不会替换已有输出文件。先部署 reader、完成新模型及真实服务验收，再切换读取；保留旧模型与原始快照用于回退。
+
+VikingDB 路径更新会重新计算贡献域，保持 grants 和 mode，不需要来源深度编码。OpenViking 文件系统的复制和移动仍按目标权限规则处理：已有目标保留自身 ACL，新目标继承目标父目录；移入个人区时清空 ACL。移动期间为最终一致，不提供跨记录原子事务。
+
 ## 相关文档
 
 - [ACL API](../api/12-acl.md) - HTTP、SDK 和 CLI 接口

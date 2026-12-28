@@ -127,3 +127,5 @@ client.acl_delete(uri)
 ```
 
 异步 Python 使用相同方法名。TypeScript 对应 `aclGet(uri)`、`aclSet`、`aclGrant`、`aclRevoke`、`aclDelete`；创建接口的 options 支持 `acl`，mkdir 使用第三个参数。Go 对应 `ACL(ctx, uri)`、`SetACL`、`SetACLMode`、`GrantACL`、`RevokeACL`、`DeleteACL`，通过 `ACLSpec` 设置创建权限。
+
+原生 VikingDB 模型中 direct_entries 从原始 `acl_grants` 读取，effective_entries 使用服务端计算结果，inherited_entries 查询父节点有效权限。`entries: []` 不触发 reset；切断继承仍用 `acl_mode: restricted`。接口形状保持不变。

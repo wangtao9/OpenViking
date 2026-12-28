@@ -14,10 +14,7 @@ from openviking.storage.acl import (
     acl_allows,
     acl_filter,
 )
-from openviking.storage.acl_native_model import (
-    NATIVE_ACL_INHERITANCE,
-    supports_native_acl_model,
-)
+from openviking.storage.acl_native_model import supports_native_acl_model
 from openviking.storage.expr import RawDSL
 from openviking_cli.session.user_id import UserIdentifier
 
@@ -109,7 +106,7 @@ def test_native_capability_requires_ready_matching_model_and_canonical_records()
             {
                 "field_name": "acl_grants",
                 "inheritance_mode": "union",
-                "reset_when": {"field_name": "acl_mode", "equals": "restricted"},
+                "cut_when": {"field_name": "acl_mode", "equals": "restricted"},
             }
         ],
     }
@@ -127,20 +124,25 @@ def test_native_capability_requires_ready_matching_model_and_canonical_records()
         )
     for field in (
         {"field_name": "acl_grants", "inheritance_mode": "union"},
-        {"field_name": "acl_grants", "inheritance_mode": "union", "reset_when": None},
-        {"field_name": "acl_grants", "inheritance_mode": "union", "reset_when": {}},
+        {
+            "field_name": "acl_grants",
+            "inheritance_mode": "union",
+            "reset_when": {"field_name": "acl_mode", "equals": "restricted"},
+        },
+        {"field_name": "acl_grants", "inheritance_mode": "union", "cut_when": None},
+        {"field_name": "acl_grants", "inheritance_mode": "union", "cut_when": {}},
         *(
             {
                 "field_name": "acl_grants",
                 "inheritance_mode": "union",
-                "reset_when": {"field_name": "acl_mode", "equals": value},
+                "cut_when": {"field_name": "acl_mode", "equals": value},
             }
             for value in (0, 1, False, True, "inherit")
         ),
         {
             "field_name": "acl_grants",
             "inheritance_mode": "union_with_reset",
-            "reset_when": {"field_name": "acl_mode", "equals": "restricted"},
+            "cut_when": {"field_name": "acl_mode", "equals": "restricted"},
         },
     ):
         assert not supports_native_acl_model(
@@ -425,7 +427,13 @@ async def test_missing_descendant_cannot_bypass_an_unindexed_raw_ancestor_reset(
         await AclManager(store).resolve(uri("A/B/C/D/new"), context())
 
 
-def test_configured_but_unready_native_model_cannot_fall_back_after_restart():
+@pytest.mark.parametrize(
+    ("schema_condition", "model_condition"),
+    [("CutWhen", None), ("ResetWhen", None), (None, "cut_when"), (None, "reset_when")],
+)
+def test_configured_but_unready_native_model_cannot_fall_back_after_restart(
+    schema_condition, model_condition
+):
     from openviking.storage.vectordb_adapters.vikingdb_private_adapter import (
         VikingDBPrivateCollectionAdapter,
     )
@@ -433,11 +441,20 @@ def test_configured_but_unready_native_model_cannot_fall_back_after_restart():
     adapter = object.__new__(VikingDBPrivateCollectionAdapter)
     adapter._index_name = "default"
     adapter._native_acl_was_enabled = False
-    adapter._collection_meta = {"Fields": []}
+    condition = {"field_name": "acl_mode", "equals": "restricted"}
+    schema_field = {"FieldName": "acl_grants"}
+    if schema_condition:
+        schema_field[schema_condition] = condition
+    model_fields = []
+    if model_condition:
+        model_fields.append(
+            {"field_name": "acl_grants", "inheritance_mode": "union", model_condition: condition}
+        )
+    adapter._collection_meta = {"Fields": [schema_field]}
     adapter._collection = SimpleNamespace(
         get_index=lambda _: {
             "FieldInheritanceModel": {
-                "inheritance_fields": [NATIVE_ACL_INHERITANCE],
+                "inheritance_fields": model_fields,
                 "ready": False,
             }
         }

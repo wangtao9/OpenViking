@@ -109,8 +109,9 @@ class VikingDBPrivateCollectionAdapter(CollectionAdapter):
         supported = isinstance(index, dict) and supports_native_acl_model(
             self._collection_meta, index
         )
+        # A condition under the former name also identifies a provisioned model.
         configured = any(
-            field.get("FieldName") == "acl_grants" and "ResetWhen" in field
+            field.get("FieldName") == "acl_grants" and ("CutWhen" in field or "ResetWhen" in field)
             for field in self._collection_meta.get("Fields", [])
         )
         model = index.get("FieldInheritanceModel", {}) if isinstance(index, dict) else {}
@@ -118,7 +119,7 @@ class VikingDBPrivateCollectionAdapter(CollectionAdapter):
             configured |= any(
                 isinstance(field, dict)
                 and field.get("field_name") == "acl_grants"
-                and "reset_when" in field
+                and ("cut_when" in field or "reset_when" in field)
                 for field in model["inheritance_fields"]
             )
         if (self._native_acl_was_enabled or configured) and not supported:

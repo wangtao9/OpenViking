@@ -117,3 +117,5 @@ client.acl_delete(uri)
 ```
 
 Async Python uses the same method names. TypeScript provides `aclGet(uri)`, `aclSet`, `aclGrant`, `aclRevoke`, and `aclDelete`; creation options accept `acl`, while mkdir accepts it as its third argument. Go provides `ACL(ctx, uri)`, `SetACL`, `SetACLMode`, `GrantACL`, `RevokeACL`, and `DeleteACL`, with `ACLSpec` values for creation.
+
+With native VikingDB inheritance, direct_entries comes from raw `acl_grants`, effective_entries uses server computation, and inherited_entries queries the parent. `entries: []` does not reset inheritance; use `acl_mode: restricted` to cut it. API shapes remain unchanged.
